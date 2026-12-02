@@ -1,0 +1,11 @@
+console/build/
+console/*.elf
+console/*.nacp
+console/*.nro
+console/*.map
+host/mtp-selftest
+host/mtp-put
+host/mtp-get
+host/mtp-ls
+host/mtp-rm
+.DS_Store
