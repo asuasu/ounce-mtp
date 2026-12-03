@@ -15,8 +15,8 @@ host/      small libmtp command-line tools for testing and deploying from a comp
 2. Connect the console to the computer with a USB data cable. Use a USB 3
    cable if you have one: it is about 4x faster.
 3. Open it as you would open an Android phone:
-   - **Windows / Linux:** it should show up as "Nintendo Switch 2" in the file
-     manager (not tested yet).
+   - **Windows:** it shows up as "Nintendo Switch 2" in File Explorer.
+   - **Linux:** it should show up in the file manager (not tested yet).
    - **macOS:** use an MTP app (for example OpenMTP), or the tools in `host/`.
      Quit Image Capture and Photos first, so they do not take the device.
 4. Press **+** on the console to exit.
@@ -34,7 +34,9 @@ charge-only cables carry no data.
 
 ## What works
 
-Tested on hardware with libmtp 1.1.23 on macOS:
+Tested on hardware with libmtp 1.1.23 on macOS. Windows' own client (File
+Explorer) was tested over USB 3: downloads up to 25 GB, uploads up to 6 GB at
+about 105 MiB/s.
 
 | | USB 3 | USB 2 |
 |---|---|---|
