@@ -43,6 +43,7 @@ Tested on hardware with libmtp 1.1.23 on macOS:
 | Upload | ~100–103 MiB/s (also for files of 4 GiB or more) | ~26 MiB/s |
 | New folder, rename, move, delete (folders recursively) | yes | yes |
 | Folder listing in one request (GetObjectPropList, used by Windows) | yes, with `host/mtp-proplist` | |
+| Upload with a 64-bit size (SendObjectPropList, used by Windows) | ~103 MiB/s, with `host/mtp-proplist -u` | |
 | Names with non-ASCII characters (é, ü, ✓, Japanese, …) | refused, see Limits | |
 
 Speeds are for single 1 GiB, 4 GiB and 5 GiB files. Files of 4 GiB and more
@@ -113,6 +114,7 @@ make -C host
 | `mtp-rm /remote/path` | delete a file or folder |
 | `mtp-selftest UPLOAD_DIR DOWNLOAD_DIR` | end-to-end test in `/ounce-mtp-test`; compare the downloads with `cmp` |
 | `mtp-proplist [/remote/folder]` | list a folder with GetObjectPropList over raw USB (libusb) and check it against the other operations |
+| `mtp-proplist -u FILE...` | upload into `/ounce-mtp-pltest` with SendObjectPropList over raw USB (4 GiB and more with a `0xFFFFFFFF` container length, like Windows) |
 | `make-testfiles.sh DIR [LARGE_MIB]` | create the self-test's files: edge-case sizes plus a large file (1024 MiB by default) |
 
 To update the app on the console while it runs:
@@ -136,14 +138,16 @@ The app writes what it does, and the details of any filesystem error, to
   sending, zero-length termination is turned on for the last chunk. When
   receiving, the computer's zero-length packet is read before the response;
   otherwise the computer blocks.
-- **MTP** (`mtp.c`): 22 operations, including GetObjectPropValue,
-  SetObjectPropValue (rename), MoveObject, GetPartialObject64 and
-  GetObjectPropList. GetObjectPropList returns all properties of a folder's
+- **MTP** (`mtp.c`): 23 operations, including GetObjectPropValue,
+  SetObjectPropValue (rename), MoveObject, GetPartialObject64,
+  GetObjectPropList and SendObjectPropList. GetObjectPropList returns all properties of a folder's
   children in one request (depth 1) or of one object (depth 0); Windows uses
   it to list folders. A listing of the whole card (deeper levels) is refused,
-  and clients fall back to listing folder by folder. libmtp never sends it to
-  this USB ID (it applies its Android workarounds to `057e:201d`), so
-  `host/mtp-proplist` tests it over raw USB. File data
+  and clients fall back to listing folder by folder. SendObjectPropList starts
+  an upload like SendObjectInfo, but with the size as 64 bits; only the file
+  name is taken from its list. libmtp never sends either operation to this
+  USB ID (it applies its Android workarounds to `057e:201d`), so
+  `host/mtp-proplist` tests them over raw USB. File data
   moves in 8 MiB USB transfers, with USB and SD access overlapping. Uploads go
   to the FS service directly, into a file created at its final size. Writing
   through `fwrite` in 1 MiB pieces reached only 64 MiB/s on the SD card; this
@@ -158,8 +162,10 @@ The app writes what it does, and the details of any filesystem error, to
   is ignored and the upload ends on the first short packet. Such a file
   cannot be created at its final size, so ounce-mtp grows it ahead of the
   data in 1 GiB steps (never past the free space) and trims it to the real
-  size at the end; the console shows no total for it. SendObjectPropList,
-  which would give the 64-bit size up front, is not implemented.
+  size at the end; the console shows no total for it. A client that uses
+  SendObjectPropList gives the 64-bit size up front; then the file is
+  created at its final size, and a `0xFFFFFFFF` container length is read as
+  that size.
 - **Objects** (`objects.c`): each file or folder gets a handle the first time
   its folder is listed, and keeps it until the app exits. A hash map finds a
   handle from (parent, name).

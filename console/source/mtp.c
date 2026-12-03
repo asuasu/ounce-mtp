@@ -46,6 +46,7 @@
 #define OP_GetObjectPropValue       0x9803
 #define OP_SetObjectPropValue       0x9804
 #define OP_GetObjectPropList        0x9805
+#define OP_SendObjectPropList       0x9808
 #define OP_GetPartialObject64       0x95C1
 
 // Responses
@@ -64,6 +65,7 @@
 #define RC_InvalidParentObject      0x201A
 #define RC_InvalidParameter         0x201D
 #define RC_InvalidObjectPropCode    0xA801
+#define RC_InvalidDataset           0xA806
 #define RC_SpecByGroupUnsupported   0xA807
 #define RC_SpecByDepthUnsupported   0xA808
 
@@ -103,7 +105,7 @@ static const u16 k_ops[] = {
     OP_GetDevicePropDesc, OP_GetDevicePropValue, OP_MoveObject,
     OP_GetPartialObject, OP_GetObjectPropsSupported, OP_GetObjectPropDesc,
     OP_GetObjectPropValue, OP_SetObjectPropValue, OP_GetObjectPropList,
-    OP_GetPartialObject64,
+    OP_SendObjectPropList, OP_GetPartialObject64,
 };
 static const u16 k_props[] = {
     PR_StorageID, PR_ObjectFormat, PR_ProtectionStatus, PR_ObjectSize,
@@ -282,8 +284,11 @@ static bool recvStream(Sink sink, void* ctx, u64* outBytes, const char* verb, u6
     const u32 containerLen = h->len;
     u64 len64 = containerLen;
     bool known = containerLen != 0xFFFFFFFFu && !largeObject;
-    if (expected != UINT64_MAX && (u32)(expected + HDR) == containerLen) {
-        len64 = expected + HDR;          // the full 64-bit length
+    // The full 64-bit length: the container's 32 bits match it, or say
+    // "4 GiB or more" (0xFFFFFFFF) after SendObjectPropList gave the size.
+    if (expected != UINT64_MAX &&
+        ((u32)(expected + HDR) == containerLen || (containerLen == 0xFFFFFFFFu && expected + HDR >= 0xFFFFFFFFull))) {
+        len64 = expected + HDR;
         known = true;
     }
     if (known && len64 < got) return false;
@@ -625,26 +630,11 @@ static bool opDeleteObject(const Container* c) {
     return respond(c, rc == 0 ? RC_OK : RC_GeneralError, 0, 0, 0, 0);
 }
 
-static bool opSendObjectInfo(const Container* c) {
-    const u8* d;
-    u32 len;
-    if (!recvDataset(&d, &len)) return false;
-    if (!storageOk(c->p[0])) return respond(c, RC_InvalidStorageID, 0, 0, 0, 0);
-    u32 parent = parentParam(c->p[1]);
-    if (parent != OBJ_ROOT) {
-        const Obj* po = objGet(parent);
-        if (!po || !po->isDir) return respond(c, RC_InvalidParentObject, 0, 0, 0, 0);
-    }
-    if (len < 53) return respond(c, RC_InvalidParameter, 0, 0, 0, 0);
-    u16 format;
-    u32 size32;
-    memcpy(&format, d + 4, 2);
-    memcpy(&size32, d + 8, 4);
-    u32 off = 52;
-    char name[768];
-    if (!rstr(d, len, &off, name, sizeof(name)) || !validName(name) || objIsHidden(parent, name))
-        return respond(c, RC_InvalidParameter, 0, 0, 0, 0);
-
+// Create the object announced by SendObjectInfo or SendObjectPropList: a
+// folder right away, a file that the following SendObject fills. `size` is
+// UINT64_MAX when the host did not say (4 GiB or more in SendObjectInfo).
+static bool beginSend(const Container* c, u32 parent, u16 format, u64 size, const char* name) {
+    if (!validName(name) || objIsHidden(parent, name)) return respond(c, RC_InvalidParameter, 0, 0, 0, 0);
     char ppath[OBJ_PATH_MAX], path[OBJ_PATH_MAX];
     if (!objPath(parent, ppath, sizeof(ppath)) || !objJoin(path, sizeof(path), ppath, name))
         return respond(c, RC_InvalidParameter, 0, 0, 0, 0);
@@ -660,7 +650,7 @@ static bool opSendObjectInfo(const Container* c) {
     } else {
         u64 total, free;
         storageSpace(&total, &free);
-        if (size32 != 0xFFFFFFFFu && size32 > free) return respond(c, RC_StoreFull, 0, 0, 0, 0);
+        if (size != UINT64_MAX && size > free) return respond(c, RC_StoreFull, 0, 0, 0, 0);
         FILE* f = fopen(path, "wb");
         if (!f) return respond(c, RC_AccessDenied, 0, 0, 0, 0);
         fclose(f);
@@ -669,9 +659,95 @@ static bool opSendObjectInfo(const Container* c) {
     if (!h) return respond(c, RC_GeneralError, 0, 0, 0, 0);
     if (!isDir) {
         g_sendHandle = h;
-        g_sendSize = size32 == 0xFFFFFFFFu ? UINT64_MAX : size32;
+        g_sendSize = size;
     }
     return respond(c, RC_OK, 3, STORAGE_ID, parent == OBJ_ROOT ? 0xFFFFFFFFu : parent, h);
+}
+
+// Storage and parent parameters shared by both operations: 0 when they are
+// valid, else the response code.
+static u16 sendTarget(const Container* c, u32* parent) {
+    if (!storageOk(c->p[0])) return RC_InvalidStorageID;
+    *parent = parentParam(c->p[1]);
+    if (*parent != OBJ_ROOT) {
+        const Obj* po = objGet(*parent);
+        if (!po || !po->isDir) return RC_InvalidParentObject;
+    }
+    return 0;
+}
+
+static bool opSendObjectInfo(const Container* c) {
+    const u8* d;
+    u32 len;
+    if (!recvDataset(&d, &len)) return false;
+    u32 parent;
+    u16 err = sendTarget(c, &parent);
+    if (err) return respond(c, err, 0, 0, 0, 0);
+    if (len < 53) return respond(c, RC_InvalidParameter, 0, 0, 0, 0);
+    u16 format;
+    u32 size32;
+    memcpy(&format, d + 4, 2);
+    memcpy(&size32, d + 8, 4);
+    u32 off = 52;
+    char name[768];
+    if (!rstr(d, len, &off, name, sizeof(name))) return respond(c, RC_InvalidParameter, 0, 0, 0, 0);
+    return beginSend(c, parent, format, size32 == 0xFFFFFFFFu ? UINT64_MAX : size32, name);
+}
+
+// Skip one property value of `type`; false when it runs past `len`.
+static bool skipValue(const u8* d, u32 len, u32* off, u16 type) {
+    static const u8 sizes[] = { 0, 1, 1, 2, 2, 4, 4, 8, 8, 16, 16 };
+    if (type == DT_STR) {
+        if (*off >= len) return false;
+        *off += 1 + d[*off] * 2;
+        return *off <= len;
+    }
+    if (type >= 1 && type <= 10) {
+        *off += sizes[type];
+        return *off <= len;
+    }
+    if (type >= 0x4001 && type <= 0x400A) {     // arrays: count, then elements
+        u32 n;
+        if (*off + 4 > len) return false;
+        memcpy(&n, d + *off, 4);
+        *off += 4;
+        u64 bytes = (u64)n * sizes[type - 0x4000];
+        if (bytes > len - *off) return false;
+        *off += (u32)bytes;
+        return true;
+    }
+    return false;
+}
+
+// SendObjectPropList: like SendObjectInfo, but the size comes as 64 bits in
+// the parameters (Windows uses it). Only the file name is used from the list.
+static bool opSendObjectPropList(const Container* c) {
+    const u8* d;
+    u32 len;
+    if (!recvDataset(&d, &len)) return false;
+    u32 parent;
+    u16 err = sendTarget(c, &parent);
+    if (err) return respond(c, err, 0, 0, 0, 0);
+    u16 format = (u16)c->p[2];
+    u64 size = ((u64)c->p[3] << 32) | c->p[4];
+    char name[768];
+    bool haveName = false;
+    u32 count, off = 4;
+    if (len < 4) return respond(c, RC_InvalidDataset, 0, 0, 0, 0);
+    memcpy(&count, d, 4);
+    for (u32 i = 0; i < count; i++) {
+        u16 pc, dt;
+        if (off + 8 > len) return respond(c, RC_InvalidDataset, 0, 0, 0, 0);
+        memcpy(&pc, d + off + 4, 2);
+        memcpy(&dt, d + off + 6, 2);
+        off += 8;
+        bool ok = (pc == PR_ObjectFileName && dt == DT_STR)
+                      ? (haveName = rstr(d, len, &off, name, sizeof(name)))
+                      : skipValue(d, len, &off, dt);
+        if (!ok) return respond(c, RC_InvalidDataset, 0, 0, 0, 0);
+    }
+    if (!haveName) return respond(c, RC_InvalidDataset, 0, 0, 0, 0);
+    return beginSend(c, parent, format, size, name);
 }
 
 // SendObject's data goes to the FS service directly (not stdio), into a file
@@ -940,7 +1016,7 @@ static bool opGetDevicePropValue(const Container* c) {
 // must still drain it.
 static bool hasDataOut(u16 op) {
     return op == OP_SendObjectInfo || op == OP_SendObject || op == OP_SetObjectPropValue ||
-           op == 0x1016 /* SetDevicePropValue */ || op == 0x9808 /* SendObjectPropList */ ||
+           op == 0x1016 /* SetDevicePropValue */ || op == OP_SendObjectPropList ||
            op == 0x9811 /* SetObjectReferences */;
 }
 
@@ -991,6 +1067,7 @@ bool mtpHandle(const u8* data, u32 len) {
     case OP_GetObjectPropValue: return opGetObjectPropValue(&c);
     case OP_SetObjectPropValue: return opSetObjectPropValue(&c);
     case OP_GetObjectPropList:  return opGetObjectPropList(&c);
+    case OP_SendObjectPropList: return opSendObjectPropList(&c);
     case OP_GetDevicePropDesc:  return opGetDevicePropDesc(&c);
     case OP_GetDevicePropValue: return opGetDevicePropValue(&c);
     default:

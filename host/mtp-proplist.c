@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
-// Test GetObjectPropList over raw USB, the way Windows lists folders.
-// libmtp never sends it to 057e:201d (its "Android bugs" flags turn it off),
-// so this talks MTP directly.
+// Test the MTP property-list operations over raw USB, the way Windows uses
+// them. libmtp never sends them to 057e:201d (its "Android bugs" flags turn
+// them off), so this talks MTP directly.
 //   mtp-proplist [/remote/folder]
-// Lists the folder from one GetObjectPropList and checks it against
-// GetObjectHandles + GetObjectPropValue, plus the refused parameter cases.
+//     Lists the folder from one GetObjectPropList and checks it against
+//     GetObjectHandles + GetObjectPropValue, plus the refused parameter cases.
+//   mtp-proplist -u FILE...
+//     Uploads the files into /ounce-mtp-pltest with SendObjectPropList +
+//     SendObject (files of 4 GiB or more with a 0xFFFFFFFF container length,
+//     as Windows does) and checks the sizes. Compare and clean up with
+//     mtp-get, cmp and mtp-rm.
 // Quit other MTP apps first: only one program can hold the interface.
 // Build: cc mtp-proplist.c $(pkg-config --cflags --libs libusb-1.0)
 #include <libusb.h>
@@ -12,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 #define VID 0x057e
 #define PID 0x201d
@@ -36,9 +43,7 @@ static void check(int ok, const char* what) {
     if (!ok) g_fail++;
 }
 
-// One transaction without a host->device data phase. Returns the response
-// code (0 on a transport error); the data phase, if any, is in g_data.
-static uint16_t transact(uint16_t op, int np, const uint32_t* p, uint32_t* rparams) {
+static int sendCommand(uint16_t op, int np, const uint32_t* p, uint32_t* tidOut) {
     uint8_t cmd[HDR + 20];
     uint32_t len = HDR + np * 4, tid = ++g_tid;
     memset(cmd, 0, sizeof(cmd));
@@ -46,10 +51,16 @@ static uint16_t transact(uint16_t op, int np, const uint32_t* p, uint32_t* rpara
     cmd[4] = 1;
     memcpy(cmd + 6, &op, 2);
     memcpy(cmd + 8, &tid, 4);
-    memcpy(cmd + HDR, p, np * 4);
+    if (np) memcpy(cmd + HDR, p, np * 4);
     int n = 0;
-    if (libusb_bulk_transfer(g_h, g_out, cmd, len, &n, 5000) || n != (int)len) return 0;
+    if (tidOut) *tidOut = tid;
+    return libusb_bulk_transfer(g_h, g_out, cmd, len, &n, 5000) == 0 && n == (int)len;
+}
 
+// Read an optional device->host data phase (into g_data) and the response.
+// Returns the response code, 0 on a transport error.
+static uint16_t readResponse(uint32_t* rparams) {
+    int n = 0;
     static uint8_t* buf;
     if (!buf) buf = malloc(DATA_CAP);
     g_dataLen = 0;
@@ -74,6 +85,81 @@ static uint16_t transact(uint16_t op, int np, const uint32_t* p, uint32_t* rpara
             return rd16(buf + 6);
         }
     }
+}
+
+// One transaction without a host->device data phase.
+static uint16_t transact(uint16_t op, int np, const uint32_t* p, uint32_t* rparams) {
+    if (!sendCommand(op, np, p, NULL)) return 0;
+    return readResponse(rparams);
+}
+
+// One transaction with a host->device data phase of `size` bytes from `mem`
+// or `f`. Past 4 GiB the container length is 0xFFFFFFFF; a phase that fills
+// its last packet ends with a zero-length packet.
+#define OUT_CHUNK (8u << 20)
+static uint16_t transactOut(uint16_t op, int np, const uint32_t* p, const uint8_t* mem, FILE* f,
+                            uint64_t size, uint32_t* rparams) {
+    uint32_t tid;
+    if (!sendCommand(op, np, p, &tid)) return 0;
+    static uint8_t* out;
+    if (!out) out = malloc(OUT_CHUNK);
+    uint64_t total = size + HDR;
+    uint32_t clen = total > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)total;
+    uint16_t type = 2;
+    memcpy(out, &clen, 4);
+    memcpy(out + 4, &type, 2);
+    memcpy(out + 6, &op, 2);
+    memcpy(out + 8, &tid, 4);
+    uint32_t n = HDR;
+    uint64_t left = size, pos = 0;
+    int done = 0;
+    for (;;) {
+        uint32_t m = left < OUT_CHUNK - n ? (uint32_t)left : OUT_CHUNK - n;
+        if (m && mem) memcpy(out + n, mem + pos, m);
+        else if (m && fread(out + n, 1, m, f) != m) return 0;
+        n += m; left -= m; pos += m;
+        if (libusb_bulk_transfer(g_h, g_out, out, n, &done, 60000) || done != (int)n) return 0;
+        n = 0;
+        if (!left) break;
+    }
+    if (total % g_mps == 0) libusb_bulk_transfer(g_h, g_out, out, 0, &done, 5000);
+    return readResponse(rparams);
+}
+
+// A property list element with a string value (handle 0: the new object).
+static uint32_t putStrProp(uint8_t* d, uint32_t off, uint16_t prop, const char* s) {
+    uint32_t h = 0;
+    uint16_t dt = 0xFFFF;
+    memcpy(d + off, &h, 4); memcpy(d + off + 4, &prop, 2); memcpy(d + off + 6, &dt, 2);
+    off += 8;
+    int n = (int)strlen(s) + 1;
+    d[off++] = (uint8_t)n;
+    for (int i = 0; i < n; i++) { d[off++] = (uint8_t)s[i]; d[off++] = 0; }
+    return off;
+}
+
+// SendObjectPropList for `name` in `parent`; returns the new handle or 0.
+// The list also carries a date and the size, which the console skips.
+static uint32_t sendPropList(uint32_t parent, uint16_t format, uint64_t size, const char* name, uint16_t* rc) {
+    uint8_t d[1024];
+    uint32_t off = 4, count = 0;
+    if (name) { off = putStrProp(d, off, 0xDC07, name); count++; }
+    off = putStrProp(d, off, 0xDC09, "20261203T120000"); count++;
+    uint32_t h = 0; uint16_t pc = 0xDC04, dt = 0x0008;
+    memcpy(d + off, &h, 4); memcpy(d + off + 4, &pc, 2); memcpy(d + off + 6, &dt, 2);
+    memcpy(d + off + 8, &size, 8);
+    off += 16; count++;
+    memcpy(d, &count, 4);
+    uint32_t p[5] = { 0x00010001u, parent, format, (uint32_t)(size >> 32), (uint32_t)size };
+    uint32_t r[5] = { 0 };
+    *rc = transactOut(0x9808, 5, p, d, NULL, off, r);
+    return *rc == 0x2001 ? r[2] : 0;
+}
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
 }
 
 static const char* str(const uint8_t* p, uint32_t* off, char* out, int cap) {
@@ -141,6 +227,49 @@ static int propList(uint32_t handle, uint32_t prop, uint32_t depth, Entry* e, in
     return parsePropList(g_data, g_dataLen, e, cap);
 }
 
+static int finish(void) {
+    transact(0x1003, 0, NULL, NULL);
+    libusb_release_interface(g_h, 0);
+    libusb_close(g_h);
+    printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
+    return g_fail != 0;
+}
+
+static int upload(int n, char** files) {
+    uint16_t rc;
+    uint32_t dir = sendPropList(0xFFFFFFFFu, 0x3001, 0, "ounce-mtp-pltest", &rc);
+    check(dir != 0, "SendObjectPropList creates the folder /ounce-mtp-pltest");
+    if (!dir) { printf("     rc 0x%04x\n", rc); return finish(); }
+    sendPropList(dir, 0x3000, 1, NULL, &rc);
+    check(rc == 0xA806, "a list without a file name is refused (Invalid_Dataset)");
+    for (int i = 0; i < n; i++) {
+        struct stat st;
+        FILE* f = fopen(files[i], "rb");
+        if (!f || stat(files[i], &st) != 0) { check(0, files[i]); continue; }
+        const char* base = strrchr(files[i], '/') ? strrchr(files[i], '/') + 1 : files[i];
+        uint64_t size = (uint64_t)st.st_size;
+        char msg[600];
+        uint32_t h = sendPropList(dir, 0x3000, size, base, &rc);
+        if (!h) {
+            snprintf(msg, sizeof(msg), "SendObjectPropList %s: rc 0x%04x", base, rc);
+            check(0, msg);
+            fclose(f);
+            continue;
+        }
+        double t0 = now();
+        rc = transactOut(0x100D, 0, NULL, NULL, f, size, NULL);
+        double dt = now() - t0;
+        fclose(f);
+        snprintf(msg, sizeof(msg), "put %-14s %11llu B  %.2fs  %.1f MiB/s%s", base, (unsigned long long)size, dt,
+                 size / 1048576.0 / dt, rc == 0x2001 ? "" : "  (failed)");
+        check(rc == 0x2001, msg);
+        uint32_t pv[2] = { h, 0xDC04 };
+        uint64_t got = transact(0x9803, 2, pv, NULL) == 0x2001 ? rd64(g_data) : ~0ull;
+        check(got == size, "     listed with its full size");
+    }
+    return finish();
+}
+
 int main(int argc, char** argv) {
     const char* path = argc > 1 ? argv[1] : "/";
     if (libusb_init(NULL)) return 1;
@@ -161,6 +290,7 @@ int main(int argc, char** argv) {
 
     uint32_t one = 1;
     if (transact(0x1002, 1, &one, NULL) != 0x2001) { fprintf(stderr, "OpenSession failed\n"); return 1; }
+    if (strcmp(path, "-u") == 0) return upload(argc - 2, argv + 2);
 
     static Entry e[20000];
     uint16_t rc;
@@ -218,9 +348,5 @@ int main(int argc, char** argv) {
         check(rc == 0x2009, "unknown handle refused (Invalid_ObjectHandle)");
     }
 
-    transact(0x1003, 0, NULL, NULL);
-    libusb_release_interface(g_h, 0);
-    libusb_close(g_h);
-    printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
-    return g_fail != 0;
+    return finish();
 }
