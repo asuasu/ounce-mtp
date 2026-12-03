@@ -115,7 +115,7 @@ make -C host
 | `mtp-rm /remote/path` | delete a file or folder |
 | `mtp-selftest UPLOAD_DIR DOWNLOAD_DIR` | end-to-end test in `/ounce-mtp-test`; compare the downloads with `cmp` |
 | `mtp-proplist [/remote/folder]` | list a folder with GetObjectPropList over raw USB (libusb) and check it against the other operations |
-| `mtp-proplist -u FILE...` | upload into `/ounce-mtp-pltest` with SendObjectPropList over raw USB (4 GiB and more with a `0xFFFFFFFF` container length, like Windows) |
+| `mtp-proplist -u FILE...` | upload into `/ounce-mtp-pltest` with SendObjectPropList over raw USB (4 GiB and more with a `0xFFFFFFFF` container length); `-uw` sends Windows' length (11) instead |
 | `make-testfiles.sh DIR [LARGE_MIB]` | create the self-test's files: edge-case sizes plus a large file (1024 MiB by default) |
 
 To update the app on the console while it runs:
@@ -157,20 +157,19 @@ run's log is kept as `ounce-mtp.log.1`.
   to the FS service directly, into a file created at its final size. Writing
   through `fwrite` in 1 MiB pieces reached only 64 MiB/s on the SD card; this
   reaches about 120 MiB/s.
-- **Uploads of 4 GiB and more:** MTP's container length field is 32 bits. The
-  standard way to send more is to put `0xFFFFFFFF` there and end the data
-  with a short packet. libmtp (1.1.23) writes `htod32(12 + size)` instead,
-  which wraps around (a 5 GiB file announces about 1 GiB); only its object
-  info says `0xFFFFFFFF`. Like Android's MTP server, ounce-mtp takes the size
-  from SendObjectInfo. A known size is used as the full 64-bit length (when it
-  matches the container's 32 bits). For `0xFFFFFFFF`, the container length
-  is ignored and the upload ends on the first short packet. Such a file
-  cannot be created at its final size, so ounce-mtp grows it ahead of the
-  data in 1 GiB steps (never past the free space) and trims it to the real
-  size at the end; the console shows no total for it. A client that uses
-  SendObjectPropList gives the 64-bit size up front; then the file is
-  created at its final size, and a `0xFFFFFFFF` container length is read as
-  that size.
+- **Uploads of 4 GiB and more:** MTP's container length field is 32 bits.
+  The standard way to send more is to put `0xFFFFFFFF` there. Clients do
+  not agree: libmtp (1.1.23) writes `htod32(12 + size)`, which wraps around
+  (a 5 GiB file announces about 1 GiB), and Windows wrote 11 for a 25 GB
+  file. Like Android's MTP server, ounce-mtp ignores the container length
+  whenever the client announced the size first:
+  - **SendObjectPropList** (Windows) gives the size as 64 bits. The file is
+    created at its final size, and exactly that many bytes are read.
+  - **SendObjectInfo** has a 32-bit size; below 4 GiB it is used the same
+    way. For 4 GiB or more it says `0xFFFFFFFF` (libmtp does this), so the
+    upload ends on the first short packet instead. The file is then grown
+    ahead of the data in 1 GiB steps (never past the free space) and
+    trimmed to the real size at the end; the console shows no total for it.
 - **Objects** (`objects.c`): each file or folder gets a handle the first time
   its folder is listed, and keeps it until the app exits. A hash map finds a
   handle from (parent, name).

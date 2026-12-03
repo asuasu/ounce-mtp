@@ -10,6 +10,9 @@
 //     SendObject (files of 4 GiB or more with a 0xFFFFFFFF container length,
 //     as Windows does) and checks the sizes. Compare and clean up with
 //     mtp-get, cmp and mtp-rm.
+//   mtp-proplist -uw FILE...
+//     The same, but files of 4 GiB or more carry the container length
+//     Windows sends for them (11, unrelated to the size).
 // Quit other MTP apps first: only one program can hold the interface.
 // Build: cc mtp-proplist.c $(pkg-config --cflags --libs libusb-1.0)
 #include <libusb.h>
@@ -97,6 +100,7 @@ static uint16_t transact(uint16_t op, int np, const uint32_t* p, uint32_t* rpara
 // or `f`. Past 4 GiB the container length is 0xFFFFFFFF; a phase that fills
 // its last packet ends with a zero-length packet.
 #define OUT_CHUNK (8u << 20)
+static uint32_t g_bigLen = 0xFFFFFFFFu;   // container length past 4 GiB
 static uint16_t transactOut(uint16_t op, int np, const uint32_t* p, const uint8_t* mem, FILE* f,
                             uint64_t size, uint32_t* rparams) {
     uint32_t tid;
@@ -104,7 +108,7 @@ static uint16_t transactOut(uint16_t op, int np, const uint32_t* p, const uint8_
     static uint8_t* out;
     if (!out) out = malloc(OUT_CHUNK);
     uint64_t total = size + HDR;
-    uint32_t clen = total > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)total;
+    uint32_t clen = total > 0xFFFFFFFFull ? g_bigLen : (uint32_t)total;
     uint16_t type = 2;
     memcpy(out, &clen, 4);
     memcpy(out + 4, &type, 2);
@@ -290,7 +294,8 @@ int main(int argc, char** argv) {
 
     uint32_t one = 1;
     if (transact(0x1002, 1, &one, NULL) != 0x2001) { fprintf(stderr, "OpenSession failed\n"); return 1; }
-    if (strcmp(path, "-u") == 0) return upload(argc - 2, argv + 2);
+    if (strcmp(path, "-uw") == 0) g_bigLen = 11;
+    if (strcmp(path, "-u") == 0 || strcmp(path, "-uw") == 0) return upload(argc - 2, argv + 2);
 
     static Entry e[20000];
     uint16_t rc;

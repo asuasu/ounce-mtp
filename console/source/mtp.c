@@ -242,9 +242,17 @@ static W datasetWriter(void) {
 static bool recvDataset(const u8** payload, u32* len) {
     u32 pkt = usbMtpPacketSize();
     u32 got = 0;
-    if (R_FAILED(usbMtpRead(g_buf[0], pkt, &got)) || got < HDR) return false;
+    Result rc0 = usbMtpRead(g_buf[0], pkt, &got);
+    if (R_FAILED(rc0) || got < HDR) {
+        logPrintf("  dataset: first read failed: rc 0x%x, %u bytes\n", rc0, got);
+        return false;
+    }
     Container* h = (Container*)g_buf[0];
-    if (h->type != CT_DATA || h->len < HDR || h->len > MTP_CHUNK - 0x1000) return false;
+    if (h->type != CT_DATA || h->len < HDR || h->len > MTP_CHUNK - 0x1000) {
+        logPrintf("  dataset: unexpected container type %u code 0x%04x length %u (%u bytes)\n",
+                  h->type, h->code, h->len, got);
+        return false;
+    }
     // Keep the data contiguous: the first packet goes right before the page
     // where the rest of the data lands.
     u8* base = g_buf[0] + 0x1000 - got;
@@ -253,9 +261,11 @@ static bool recvDataset(const u8** payload, u32* len) {
     if (got < total) {
         // base + got is g_buf[0] + 0x1000: page-aligned, as usb:ds requires.
         u32 more = 0;
-        if (got != pkt || R_FAILED(usbMtpRead(base + got, total - got, &more)) ||
-            got + more < total)
+        Result rc1 = got == pkt ? usbMtpRead(base + got, total - got, &more) : 0;
+        if (got != pkt || R_FAILED(rc1) || got + more < total) {
+            logPrintf("  dataset: short: %u of %u bytes (rc 0x%x)\n", got + more, total, rc1);
             return false;
+        }
     }
     // The host follows a phase that fills its last packet with a zero-length
     // packet; it waits for us to take it before it reads our response.
@@ -268,30 +278,45 @@ static bool recvDataset(const u8** payload, u32* len) {
 typedef bool (*Sink)(void* ctx, const u8* data, u32 len);
 
 // Receive the data phase of SendObject in MTP_XFER pieces, overlapping USB
-// with `sink` (the SD card write). The phase ends when the container length
-// is reached or on a short packet when the length is unknown (> 4 GiB).
-// `expected` is the object size from SendObjectInfo (UINT64_MAX when the host
-// said "4 GiB or more"). libmtp writes the container length as 32 bits even
-// past 4 GiB (htod32(12 + size)), so for large objects the container length
-// cannot be trusted: then the phase ends on the first short packet instead.
+// with `sink` (the SD card write). `expected` is the object size from
+// SendObjectInfo/SendObjectPropList, UINT64_MAX when the host did not say
+// (SendObjectInfo for 4 GiB or more). A known size sets the length; the
+// container length is not trusted past 4 GiB (libmtp wraps it to 32 bits,
+// Windows sends an unrelated small number). With an unknown size the phase
+// ends on the first short packet.
 static bool recvStream(Sink sink, void* ctx, u64* outBytes, const char* verb, u64 expected, bool largeObject) {
     u32 pkt = usbMtpPacketSize();
     u32 got = 0;
-    if (R_FAILED(usbMtpRead(g_buf[1], pkt, &got)) || got < HDR) return false;
+    Result rc0 = usbMtpRead(g_buf[1], pkt, &got);
+    if (R_FAILED(rc0) || got < HDR) {
+        logPrintf("  data phase: first read failed: rc 0x%x, %u bytes\n", rc0, got);
+        return false;
+    }
     // Copy what we need from the header: g_buf[1] is reused for file data.
     const Container* h = (const Container*)g_buf[1];
-    if (h->type != CT_DATA) return false;
+    if (h->type != CT_DATA) {
+        logPrintf("  data phase: expected data, got container type %u code 0x%04x length %u (%u bytes)\n",
+                  h->type, h->code, h->len, got);
+        return false;
+    }
     const u32 containerLen = h->len;
     u64 len64 = containerLen;
     bool known = containerLen != 0xFFFFFFFFu && !largeObject;
-    // The full 64-bit length: the container's 32 bits match it, or say
-    // "4 GiB or more" (0xFFFFFFFF) after SendObjectPropList gave the size.
-    if (expected != UINT64_MAX &&
-        ((u32)(expected + HDR) == containerLen || (containerLen == 0xFFFFFFFFu && expected + HDR >= 0xFFFFFFFFull))) {
+    // A size from SendObjectInfo/SendObjectPropList decides the length, as
+    // in Android's MTP server: hosts do not agree on the container length
+    // past 4 GiB (libmtp wraps it to 32 bits, Windows sends a small
+    // unrelated number, the spec says 0xFFFFFFFF).
+    if (expected != UINT64_MAX) {
         len64 = expected + HDR;
         known = true;
+        if (containerLen != (u32)len64 && containerLen != 0xFFFFFFFFu)
+            logPrintf("  container length %u ignored: using the announced size\n", containerLen);
     }
-    if (known && len64 < got) return false;
+    if (known && len64 < got) {
+        logPrintf("  data phase: container length %u but the first packet has %u bytes (expected %llu)\n",
+                  containerLen, got, (unsigned long long)expected);
+        return false;
+    }
     const u64 total = known ? len64 - HDR : UINT64_MAX;
     u64 remaining = known ? len64 - got : UINT64_MAX;
     u64 bytes = got - HDR;
@@ -747,6 +772,8 @@ static bool opSendObjectPropList(const Container* c) {
         if (!ok) return respond(c, RC_InvalidDataset, 0, 0, 0, 0);
     }
     if (!haveName) return respond(c, RC_InvalidDataset, 0, 0, 0, 0);
+    logPrintf("SendObjectPropList: format 0x%04x, size %llu, %u properties, %u bytes\n", format,
+              (unsigned long long)size, count, len);
     return beginSend(c, parent, format, size, name);
 }
 
