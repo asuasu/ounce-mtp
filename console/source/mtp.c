@@ -520,7 +520,7 @@ static bool opGetDeviceInfo(const Container* c) {
     warr16(&w, formats, 2);
     wstr(&w, "Nintendo");
     wstr(&w, DEVICE_NAME);
-    wstr(&w, "ounce-mtp 0.0.2");
+    wstr(&w, "ounce-mtp 0.0.3");
     wstr(&w, "ounce-mtp");
     return sendDataset(c, &w) && respond(c, RC_OK, 0, 0, 0, 0);
 }

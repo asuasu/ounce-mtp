@@ -41,7 +41,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 TARGET		:=	ounce-mtp
 APP_TITLE	:=	ounce-mtp
 APP_AUTHOR	:=	ounce-mtp
-APP_VERSION	:=	0.0.2
+APP_VERSION	:=	0.0.3
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data
