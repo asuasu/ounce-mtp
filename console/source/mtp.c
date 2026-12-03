@@ -45,6 +45,7 @@
 #define OP_GetObjectPropDesc        0x9802
 #define OP_GetObjectPropValue       0x9803
 #define OP_SetObjectPropValue       0x9804
+#define OP_GetObjectPropList        0x9805
 #define OP_GetPartialObject64       0x95C1
 
 // Responses
@@ -63,6 +64,8 @@
 #define RC_InvalidParentObject      0x201A
 #define RC_InvalidParameter         0x201D
 #define RC_InvalidObjectPropCode    0xA801
+#define RC_SpecByGroupUnsupported   0xA807
+#define RC_SpecByDepthUnsupported   0xA808
 
 // Formats
 #define FMT_Undefined   0x3000
@@ -99,7 +102,8 @@ static const u16 k_ops[] = {
     OP_GetObject, OP_DeleteObject, OP_SendObjectInfo, OP_SendObject,
     OP_GetDevicePropDesc, OP_GetDevicePropValue, OP_MoveObject,
     OP_GetPartialObject, OP_GetObjectPropsSupported, OP_GetObjectPropDesc,
-    OP_GetObjectPropValue, OP_SetObjectPropValue, OP_GetPartialObject64,
+    OP_GetObjectPropValue, OP_SetObjectPropValue, OP_GetObjectPropList,
+    OP_GetPartialObject64,
 };
 static const u16 k_props[] = {
     PR_StorageID, PR_ObjectFormat, PR_ProtectionStatus, PR_ObjectSize,
@@ -486,7 +490,7 @@ static bool opGetDeviceInfo(const Container* c) {
     warr16(&w, formats, 2);
     wstr(&w, "Nintendo");
     wstr(&w, DEVICE_NAME);
-    wstr(&w, "ounce-mtp 0.2");
+    wstr(&w, "ounce-mtp 0.0.2");
     wstr(&w, "ounce-mtp");
     return sendDataset(c, &w) && respond(c, RC_OK, 0, 0, 0, 0);
 }
@@ -673,17 +677,37 @@ static bool opSendObjectInfo(const Container* c) {
 // SendObject's data goes to the FS service directly (not stdio), into a file
 // created at its final size when that is known. Measured over USB 3: fwrite
 // in 1 MiB pieces wrote 64 MiB/s, this writes about 120 MiB/s.
+// When the size is unknown (4 GiB or more), the file is grown ahead of the
+// data in GROW_STEP pieces instead of by every write, and trimmed at the end.
+#define GROW_STEP (1ull << 30)
+
 typedef struct {
     FsFile file;
-    s64 off;
+    s64 off;      // bytes written
+    s64 size;     // current file size (>= off)
     Result rc;
 } FileSink;
 
+// Make the file at least `end` bytes long, reserving up to GROW_STEP more
+// (never more than the free space). On failure the write that follows
+// extends the file itself (append mode) and reports a full card.
+static void sinkReserve(FileSink* s, s64 end) {
+    if (end <= s->size) return;
+    u64 total, free;
+    storageSpace(&total, &free);
+    s64 want = end + (s64)GROW_STEP;
+    if ((u64)(want - s->size) > free) want = s->size + (s64)free;
+    if (want < end) return;
+    if (R_SUCCEEDED(fsFileSetSize(&s->file, want))) s->size = want;
+}
+
 static bool fileSink(void* ctx, const u8* data, u32 len) {
     FileSink* s = ctx;
+    sinkReserve(s, s->off + len);
     Result rc = fsFileWrite(&s->file, s->off, data, len, FsWriteOption_None);
     if (R_FAILED(rc)) { s->rc = rc; return false; }
     s->off += len;
+    if (s->off > s->size) s->size = s->off;
     return true;
 }
 
@@ -695,20 +719,19 @@ static bool sinkOpen(FileSink* s, const char* path, u64 size) {
     char p[FS_MAX_PATH] = {0};
     if (!fs || strlen(fp) >= sizeof(p)) return false;
     memcpy(p, fp, strlen(fp) + 1);
-    bool prealloc = size != UINT64_MAX;
+    s->size = size != UINT64_MAX ? (s64)size : 0;
     fsFsDeleteFile(fs, p);
-    Result rc = fsFsCreateFile(fs, p, prealloc ? (s64)size : 0, 0);
-    if (R_SUCCEEDED(rc))
-        rc = fsFsOpenFile(fs, p, FsOpenMode_Write | (prealloc ? 0 : FsOpenMode_Append), &s->file);
+    Result rc = fsFsCreateFile(fs, p, s->size, 0);
+    if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(fs, p, FsOpenMode_Write | FsOpenMode_Append, &s->file);
     if (R_FAILED(rc)) { logPrintf("  open failed: rc 0x%x\n", rc); return false; }
     return true;
 }
 
-// Close; trims a preallocated file to what was written.
-static void sinkClose(FileSink* s, u64 expected) {
-    if (!s->rc && expected != UINT64_MAX && (u64)s->off != expected)
-        fsFileSetSize(&s->file, s->off);
-    Result rc = fsFileFlush(&s->file);
+// Close; trims the file to what was written.
+static void sinkClose(FileSink* s) {
+    Result rc = 0;
+    if (s->size != s->off) rc = fsFileSetSize(&s->file, s->off);
+    if (R_SUCCEEDED(rc)) rc = fsFileFlush(&s->file);
     if (R_FAILED(rc) && !s->rc) s->rc = rc;
     fsFileClose(&s->file);
 }
@@ -726,7 +749,7 @@ static bool opSendObject(const Container* c) {
     u64 bytes = 0;
     u64 t0 = armTicksToNs(armGetSystemTick());
     bool ok = recvStream(open ? fileSink : NULL, &s, &bytes, "recv", g_sendSize, g_sendSize == UINT64_MAX);
-    if (open) sinkClose(&s, ok ? bytes : UINT64_MAX);
+    if (open) sinkClose(&s);
     u64 ns = armTicksToNs(armGetSystemTick()) - t0;
     if (!ok) {
         if (open) { unlink(path); objForget(h); }
@@ -837,6 +860,63 @@ static bool opSetObjectPropValue(const Container* c) {
     return respond(c, RC_OK, 0, 0, 0, 0);
 }
 
+// GetObjectPropList: properties of one object (depth 0) or of a folder's
+// children (depth 1) in one data phase. Windows lists folders with it.
+// Deeper listings (the whole card) are refused; hosts then fall back to
+// GetObjectHandles.
+static bool opGetObjectPropList(const Container* c) {
+    u32 handle = c->p[0], fmt = c->p[1], prop = c->p[2], depth = c->p[4];
+    if (prop == 0) return respond(c, RC_SpecByGroupUnsupported, 0, 0, 0, 0);
+    if (prop != 0xFFFFFFFFu && !propType((u16)prop)) return respond(c, RC_InvalidObjectPropCode, 0, 0, 0, 0);
+
+    uint32_t* hs = NULL;
+    int n;
+    if (depth == 0) {
+        if (handle == 0 || handle == 0xFFFFFFFFu) return respond(c, RC_SpecByDepthUnsupported, 0, 0, 0, 0);
+        if (!objGet(handle)) return respond(c, RC_InvalidObjectHandle, 0, 0, 0, 0);
+        hs = malloc(sizeof(*hs));
+        if (!hs) return respond(c, RC_GeneralError, 0, 0, 0, 0);
+        hs[0] = handle;
+        n = 1;
+    } else if (depth == 1) {
+        u32 parent = (handle == 0 || handle == 0xFFFFFFFFu) ? OBJ_ROOT : handle;
+        const Obj* po = parent == OBJ_ROOT ? NULL : objGet(parent);
+        if (parent != OBJ_ROOT && !po) return respond(c, RC_InvalidObjectHandle, 0, 0, 0, 0);
+        n = (po && !po->isDir) ? 0 : objList(parent, false, &hs);
+        if (n < 0) return respond(c, RC_InvalidObjectHandle, 0, 0, 0, 0);
+    } else {
+        return respond(c, RC_SpecByDepthUnsupported, 0, 0, 0, 0);
+    }
+
+    // File data buffers are free here; a folder of ~10,000 entries fits.
+    W w = { g_buf[0] + HDR, 0, MTP_XFER - HDR, false };
+    w32(&w, 0);                                   // element count, filled in below
+    u32 count = 0;
+    for (int i = 0; i < n && !w.overflow; i++) {
+        const Obj* o;
+        struct stat st;
+        char path[OBJ_PATH_MAX];
+        if (!statObj(hs[i], &o, &st, path)) continue;   // vanished since the listing
+        if (fmt && fmt != 0xFFFFFFFFu && fmt != (o->isDir ? FMT_Association : FMT_Undefined)) continue;
+        for (u32 k = 0; k < sizeof(k_props) / 2; k++) {
+            u16 pc = k_props[k];
+            if (prop != 0xFFFFFFFFu && prop != pc) continue;
+            w32(&w, hs[i]);
+            w16(&w, pc);
+            w16(&w, propType(pc));
+            propValue(&w, hs[i], o, &st, pc);
+            count++;
+        }
+    }
+    free(hs);
+    if (w.overflow) {
+        logPrintf("folder too large for GetObjectPropList\n");
+        return respond(c, RC_GeneralError, 0, 0, 0, 0);
+    }
+    memcpy(w.p, &count, 4);
+    return sendDataset(c, &w) && respond(c, RC_OK, 0, 0, 0, 0);
+}
+
 static bool opGetDevicePropDesc(const Container* c) {
     if (c->p[0] != DPR_FriendlyName) return respond(c, RC_DevicePropNotSupported, 0, 0, 0, 0);
     W w = datasetWriter();
@@ -910,6 +990,7 @@ bool mtpHandle(const u8* data, u32 len) {
     case OP_GetObjectPropDesc:  return opGetObjectPropDesc(&c);
     case OP_GetObjectPropValue: return opGetObjectPropValue(&c);
     case OP_SetObjectPropValue: return opSetObjectPropValue(&c);
+    case OP_GetObjectPropList:  return opGetObjectPropList(&c);
     case OP_GetDevicePropDesc:  return opGetDevicePropDesc(&c);
     case OP_GetDevicePropValue: return opGetDevicePropValue(&c);
     default:

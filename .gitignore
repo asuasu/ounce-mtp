@@ -4,6 +4,7 @@ console/*.nacp
 console/*.nro
 console/*.map
 host/mtp-selftest
+host/mtp-proplist
 host/mtp-put
 host/mtp-get
 host/mtp-ls
