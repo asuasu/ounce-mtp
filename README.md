@@ -66,7 +66,8 @@ USB packet (500 B, 1012 B) or on the 1 MiB dataset buffer.
   console). Entries like that can still be opened and deleted by their exact
   name, for example over FTP: `DELE /dir/café.txt`, `RMD /dir/ü`.
 - **One transfer at a time.** The console is busy during a transfer, and +
-  only works while it is idle.
+  only works while it is idle. **Y** cancels a transfer that hangs (for
+  example after the computer's MTP app crashed) and restarts USB.
 - **Speed is set by the computer's MTP client and the SD card, not by MTP.**
   Measured over USB 3 during development:
 
@@ -124,15 +125,19 @@ To update the app on the console while it runs:
 
 The app writes what it does, and the details of any filesystem error, to
 `sdmc:/switch/ounce-mtp/ounce-mtp.log`. You can read it over MTP:
-`host/mtp-get /switch/ounce-mtp/ounce-mtp.log ./ounce-mtp.log`.
+`host/mtp-get /switch/ounce-mtp/ounce-mtp.log ./ounce-mtp.log`. The previous
+run's log is kept as `ounce-mtp.log.1`.
 
 ## How it works
 
 - **USB** (`usb.c`): one interface of class 6/1/1 (still image, "MTP") with
   bulk IN, bulk OUT and interrupt IN endpoints on `usb:ds`, as `057e:201d`.
   On Switch 2, `usb:ds` needs page-aligned transfer buffers; libounce has the
-  other Switch 2 fixes. A transfer that stalls for 15 s is cancelled, and the
-  app waits for the computer again.
+  other Switch 2 fixes. Transfers have no time limit: Windows pauses a
+  download in bursts while it writes to its own disk, and a time limit cut
+  such downloads off. Like Android's MTP server, the app waits as long as the
+  computer stays connected; a disconnect, a USB reset or **Y** ends the
+  transfer.
 - **Zero-length packets:** a data phase whose length is a multiple of the
   packet size ends with a zero-length packet, in both directions. When
   sending, zero-length termination is turned on for the last chunk. When

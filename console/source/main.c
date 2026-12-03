@@ -16,6 +16,17 @@
 //---------------------------------------------------------------------------
 static PrintConsole* g_con;
 static char g_status[96] = "starting";
+static PadState g_pad;
+static bool g_restartRequested;
+
+// Runs while a transfer waits for the client: Y cancels the transfer and
+// restarts USB, so the client sees a disconnect instead of a hung transfer.
+static bool waitHook(void) {
+    padUpdate(&g_pad);
+    consoleUpdate(NULL);
+    if (padGetButtonsDown(&g_pad) & HidNpadButton_Y) g_restartRequested = true;
+    return g_restartRequested;
+}
 
 static void headerLine(int row, const char* text) {
     int width = g_con->consoleWidth - 1;   // a full row would wrap and scroll
@@ -39,7 +50,7 @@ static void drawHeader(void) {
     rule[width] = 0;
     headerLine(1, APP_TITLE);
     headerLine(2, g_status);
-    headerLine(3, "+ exit (when idle)   Y restart USB   The Nintendo folder is hidden.");
+    headerLine(3, "+ exit (when idle)   Y restart USB / cancel a transfer   Nintendo folder hidden");
     headerLine(4, rule);
     fflush(stdout);
     logWindow();
@@ -56,8 +67,8 @@ int main(int argc, char** argv) {
     (void)argc; (void)argv;
     g_con = consoleInit(NULL);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    PadState pad;
-    padInitializeDefault(&pad);
+    padInitializeDefault(&g_pad);
+    usbMtpSetWaitHook(waitHook);
     logOpen();
 
     logWindow();
@@ -71,8 +82,8 @@ int main(int argc, char** argv) {
         logPrintf("USB setup failed: 0x%x\n", rc);
         setStatus("USB setup failed. Press + to exit.");
         while (appletMainLoop()) {
-            padUpdate(&pad);
-            if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
+            padUpdate(&g_pad);
+            if (padGetButtonsDown(&g_pad) & HidNpadButton_Plus) break;
             consoleUpdate(NULL);
         }
         mtpExit();
@@ -90,8 +101,8 @@ int main(int argc, char** argv) {
     int lastState = -2;
 
     while (appletMainLoop()) {
-        padUpdate(&pad);
-        u64 down = padGetButtonsDown(&pad);
+        padUpdate(&g_pad);
+        u64 down = padGetButtonsDown(&g_pad);
         if (down & HidNpadButton_Plus) break;
 
         // A cable pulled out (state Detached) leaves usb:ds unable to
@@ -99,7 +110,8 @@ int main(int argc, char** argv) {
         // Resets by the host (libmtp does one on every close) go through
         // other states and need nothing.
         int state = usbMtpState();
-        bool restart = (down & HidNpadButton_Y) != 0;
+        bool restart = (down & HidNpadButton_Y) != 0 || g_restartRequested;
+        g_restartRequested = false;
         if (state != lastState) {
             logPrintf("usb state %d -> %d\n", lastState, state);
             if (state == UsbState_Detached && lastState >= 0) restart = true;

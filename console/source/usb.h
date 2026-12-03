@@ -16,8 +16,9 @@ int    usbMtpState(void);
 u32    usbMtpPacketSize(void);
 const char* usbMtpSpeedName(void);
 
-/// Ask any blocking wait to give up (checked every 250 ms).
-void   usbMtpRequestAbort(bool abort);
+/// Called every 250 ms while a transfer waits for the host; returning true
+/// cancels the transfer.
+void   usbMtpSetWaitHook(bool (*hook)(void));
 
 /// Bulk OUT (host -> console). `buf` must be 0x1000-aligned.
 Result usbMtpReadPost(void* buf, u32 size, u32* urb);

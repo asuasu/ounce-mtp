@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Console output that is also appended to sdmc:/switch/ounce-mtp/ounce-mtp.log
-// (progress lines, which start with '\r', go to the screen only).
+// (progress lines, which start with '\r', go to the screen only). The previous
+// run's log is kept as ounce-mtp.log.1.
 #pragma once
 #include <switch.h>
 

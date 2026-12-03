@@ -7,6 +7,7 @@
 #include "log.h"
 
 #define LOG_PATH "sdmc:/switch/ounce-mtp/ounce-mtp.log"
+#define LOG_PREV LOG_PATH ".1"   // the previous run's log
 // Opened per line: a file held open for writing cannot be stat'ed (or read
 // over MTP) on this system.
 static FILE* g_log;
@@ -16,6 +17,8 @@ static void logBegin(void) { if (g_logOn) g_log = fopen(LOG_PATH, "a"); }
 static void logEnd(void) { if (g_log) fclose(g_log); g_log = NULL; }
 
 void logOpen(void) {
+    remove(LOG_PREV);
+    rename(LOG_PATH, LOG_PREV);
     FILE* f = fopen(LOG_PATH, "w");
     if (f) fclose(f);
     g_logOn = f != NULL;

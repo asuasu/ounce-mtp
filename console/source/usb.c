@@ -10,7 +10,7 @@ static UsbDsEndpoint* g_epIn;
 static UsbDsEndpoint* g_epOut;
 static UsbDsEndpoint* g_epIntr;
 static bool g_up;
-static volatile bool g_abort;
+static bool (*g_waitHook)(void);
 static u8* g_zlpBuf;
 static bool g_zltWorks = true;
 
@@ -166,7 +166,7 @@ const char* usbMtpSpeedName(void) {
     }
 }
 
-void usbMtpRequestAbort(bool abort) { g_abort = abort; }
+void usbMtpSetWaitHook(bool (*hook)(void)) { g_waitHook = hook; }
 
 static bool isTimeout(Result rc) {
     return R_MODULE(rc) == Module_Kernel && R_DESCRIPTION(rc) == KernelError_TimedOut;
@@ -195,7 +195,11 @@ static void cancelEp(UsbDsEndpoint* ep) {
     if (R_SUCCEEDED(eventWait(&ep->CompletionEvent, 500000000ull))) eventClear(&ep->CompletionEvent);
 }
 
-#define XFER_TIMEOUT_NS 15000000000ull   // a host that stops for 15 s is out of sync
+// Data phases have no time limit: a host may stop reading or sending for a
+// long time (Windows pauses downloads while it writes to its own disk), and
+// Android's MTP server waits too. A wait ends when the transfer completes,
+// the host goes away (no longer configured), or the wait hook cancels it.
+#define XFER_TIMEOUT_NS UINT64_MAX
 
 static Result waitEp(UsbDsEndpoint* ep, u32 urb, u32* got, u64 timeoutNs) {
     u64 start = armTicksToNs(armGetSystemTick());
@@ -208,7 +212,11 @@ static Result waitEp(UsbDsEndpoint* ep, u32 urb, u32* got, u64 timeoutNs) {
         }
         if (!isTimeout(rc)) return rc;
         bool late = timeoutNs != UINT64_MAX && armTicksToNs(armGetSystemTick()) - start > timeoutNs;
-        if (g_abort || late || !usbMtpConfigured()) {
+        bool gone = !usbMtpConfigured();
+        bool cancel = !late && !gone && g_waitHook && g_waitHook();
+        if (late || gone || cancel) {
+            if (gone) logPrintf("\nusb: client went away during a transfer\n");
+            if (cancel) logPrintf("\nusb: transfer cancelled on the console\n");
             cancelEp(ep);
             return MAKERESULT(Module_Kernel, late ? KernelError_TimedOut : KernelError_Cancelled);
         }
