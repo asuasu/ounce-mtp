@@ -43,7 +43,10 @@ static Result initInner(void) {
     struct usb_device_descriptor dev = {
         .bLength = USB_DT_DEVICE_SIZE,
         .bDescriptorType = USB_DT_DEVICE,
-        .bcdUSB = 0x0110,
+        // A SuperSpeed-capable device reports 0x0210 at full and high speed,
+        // so hosts read the BOS and can tell the user it would run faster
+        // on a USB 3 link.
+        .bcdUSB = 0x0210,
         .bMaxPacketSize0 = 0x40,
         .idVendor = MTP_USB_VID,
         .idProduct = MTP_USB_PID,
@@ -54,7 +57,6 @@ static Result initInner(void) {
         .bNumConfigurations = 1,
     };
     TRY(usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev));
-    dev.bcdUSB = 0x0200;
     TRY(usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
     dev.bcdUSB = 0x0300;
     dev.bMaxPacketSize0 = 0x09;
