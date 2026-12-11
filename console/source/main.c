@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
-// ounce-mtp: expose the Switch 2's SD card to a computer over USB as an MTP
-// device (like an Android phone).
+// ounce-mtp: expose the Switch 2's SD card, or the games' saves, to a computer
+// over USB as an MTP device (like an Android phone).
 #include <stdio.h>
 #include <switch.h>
 #include "log.h"
 
 #include "mtp.h"
+#include "saves.h"
 #include "usb.h"
 
 #define APP_TITLE   "ounce-mtp 0.0.3: SD card over USB (MTP)"
-#define HEADER_ROWS 4
+#define HEADER_ROWS 5
 
 //---------------------------------------------------------------------------
 // Screen: a fixed header (title, status, controls) above the scrolling log.
@@ -18,6 +19,7 @@ static PrintConsole* g_con;
 static char g_status[96] = "starting";
 static PadState g_pad;
 static bool g_restartRequested;
+static bool g_savesMode;   // showing the games' saves instead of the SD card
 
 // Runs while a transfer waits for the client: Y cancels the transfer and
 // restarts USB, so the client sees a disconnect instead of a hung transfer.
@@ -50,12 +52,38 @@ static void drawHeader(void) {
     rule[width] = 0;
     headerLine(1, APP_TITLE);
     headerLine(2, g_status);
-    headerLine(3, "+ exit (when idle)   Y restart USB / cancel a transfer   Nintendo folder hidden");
-    headerLine(4, rule);
+    headerLine(3, g_savesMode ? "Showing: game saves and cache storage (changes are saved at once)"
+                              : "Showing: the SD card (the Nintendo folder is hidden)");
+    headerLine(4, "+ exit (when idle)   X SD card / saves   Y restart USB / cancel a transfer");
+    headerLine(5, rule);
     fflush(stdout);
     logWindow();
     g_con->cursorX = cx;
     g_con->cursorY = cy;
+}
+
+// X: show the games' saves, or the SD card again. Returns true if the mode
+// changed (USB must then restart, so the client reads the new storage).
+static bool toggleSaves(void) {
+    bool on = !g_savesMode;
+    if (on) {
+        logPrintf("reading saves...\n");
+        consoleUpdate(NULL);
+        int n = savesScan();
+        if (n <= 0) {
+            logPrintf(n < 0 ? "cannot read the saves\n" : "no saves found\n");
+            savesClear();
+            return false;
+        }
+        logPrintf("saves: %d games, %d saves\n", savesGameCount(), n);
+    } else {
+        savesClear();
+    }
+    g_savesMode = on;
+    mtpSetSavesMode(on);
+    logPrintf(on ? "showing game saves\n" : "showing the SD card\n");
+    drawHeader();
+    return true;
 }
 
 static void setStatus(const char* s) {
@@ -112,6 +140,7 @@ int main(int argc, char** argv) {
         int state = usbMtpState();
         bool restart = (down & HidNpadButton_Y) != 0 || g_restartRequested;
         g_restartRequested = false;
+        if ((down & HidNpadButton_X) && toggleSaves()) restart = true;
         if (state != lastState) {
             logPrintf("usb state %d -> %d\n", lastState, state);
             if (state == UsbState_Detached && lastState >= 0) restart = true;
@@ -185,6 +214,7 @@ int main(int argc, char** argv) {
     }
 
     usbMtpExit();
+    savesClear();
     mtpExit();
     logClose();
     consoleExit(NULL);

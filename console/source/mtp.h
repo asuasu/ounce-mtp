@@ -11,6 +11,9 @@ bool mtpInit(void);
 void mtpExit(void);
 /// Forget the session after the host went away.
 void mtpReset(void);
+/// Show the games' saves (saves.h, scanned by the caller) instead of the SD
+/// card, or back. Forgets every handle: restart USB so the client re-reads.
+void mtpSetSavesMode(bool on);
 /// Buffer for the next command container (page-aligned, 0x1000 bytes).
 uint8_t* mtpCommandBuffer(void);
 /// Handle one container received on bulk OUT. Returns false on a transport

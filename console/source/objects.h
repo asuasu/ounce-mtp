@@ -17,8 +17,17 @@ typedef struct {
 } Obj;
 
 void        objInit(const char* rootPath);   // e.g. "sdmc:"
+/// Forget every handle; the tree becomes the SD card or, with `savesMode`,
+/// the games and their saves (saves.h).
+void        objReset(bool savesMode);
+/// Saves mode: the root and the game folders, which exist only as names.
+bool        objIsVirtual(uint32_t handle);
+/// Saves mode: the root, game and save folders, which cannot be changed.
+bool        objIsProtected(uint32_t handle);
 const Obj*  objGet(uint32_t handle);          // NULL if unknown/deleted
-/// Full path ("sdmc:/a/b"); OBJ_ROOT gives the root ("sdmc:/").
+/// Full path ("sdmc:/a/b"); OBJ_ROOT gives the root ("sdmc:/"). In saves
+/// mode a path inside a save is "svN:/a/b" (the save is mounted on demand);
+/// the root and game folders give "saves:/...", which cannot be opened.
 bool        objPath(uint32_t handle, char* out, int outSize);
 /// Find or create the handle of `name` in `parent`.
 uint32_t    objIntern(uint32_t parent, const char* name, bool isDir);

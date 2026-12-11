@@ -16,6 +16,7 @@
 
 #include "mtp.h"
 #include "objects.h"
+#include "saves.h"
 #include "usb.h"
 
 // Container types
@@ -61,6 +62,7 @@
 #define RC_DevicePropNotSupported   0x200A
 #define RC_StoreFull                0x200C
 #define RC_AccessDenied             0x200F
+#define RC_ObjectWriteProtected     0x200D
 #define RC_NoValidObjectInfo        0x2015
 #define RC_InvalidParentObject      0x201A
 #define RC_InvalidParameter         0x201D
@@ -94,7 +96,8 @@
 
 #define DPR_FriendlyName    0xD402
 
-#define STORAGE_ID 0x00010001u
+static bool g_saves;   // the storage is the games' saves (saves.h), not the SD card
+#define STORAGE_ID (g_saves ? 0x00020001u : 0x00010001u)
 #define ROOT       "sdmc:"
 #define DEVICE_NAME "Nintendo Switch 2"
 
@@ -442,15 +445,37 @@ static bool validName(const char* name) {
     return true;
 }
 
+// A path for the log: SD card paths without "sdmc:".
+static const char* shown(const char* path) { return strncmp(path, "sdmc:", 5) == 0 ? path + 5 : path; }
+
+// "dev:/a/b" -> the device's FS ("sdmc", or a save's "svN") and "/a/b" in
+// fsPath (FS_MAX_PATH bytes). NULL for a path the FS cannot take whole.
+static FsFileSystem* fsOfPath(const char* path, char* fsPath) {
+    const char* colon = strchr(path, ':');
+    if (!colon || colon - path >= 16) return NULL;
+    char dev[16];
+    memcpy(dev, path, colon - path);
+    dev[colon - path] = 0;
+    const char* p = colon + 1;
+    if (p[0] != '/' || strlen(p) >= FS_MAX_PATH) return NULL;   // never act on a truncated path
+    memset(fsPath, 0, FS_MAX_PATH);
+    memcpy(fsPath, p, strlen(p) + 1);
+    return fsdevGetDeviceFileSystem(dev);
+}
+
 // Delete a file, or a folder and everything in it. Folders go through the FS
 // service's recursive delete, which also removes entries a listing hides.
 static int rmTree(const char* path) {
-    FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
+    char fsPath[FS_MAX_PATH];
+    FsFileSystem* fs = fsOfPath(path, fsPath);
     if (!fs) return -1;
-    const char* p = strncmp(path, "sdmc:", 5) == 0 ? path + 5 : path;
-    char fsPath[FS_MAX_PATH] = {0};
-    if (p[0] != '/' || strlen(p) >= sizeof(fsPath)) return -1;   // never delete a truncated path
-    memcpy(fsPath, p, strlen(p) + 1);
+    // Never the top of a device: on the SD card that is everything, in saves
+    // mode it is a whole save (game and save folders are refused before
+    // this, so reaching here would be a bug).
+    if (strspn(fsPath, "/") == strlen(fsPath)) {
+        logPrintf("  refused: will not delete the root of %s\n", path);
+        return -1;
+    }
     FsDirEntryType type;
     Result rc = fsFsGetEntryType(fs, fsPath, &type);
     if (R_SUCCEEDED(rc))
@@ -463,10 +488,14 @@ static int rmTree(const char* path) {
     return 0;
 }
 
-static void storageSpace(u64* total, u64* free) {
+// Space on the device that `path` is on (the SD card, or one save).
+static void storageSpace(const char* path, u64* total, u64* free) {
     struct statvfs st;
+    char root[24];
+    const char* colon = strchr(path, ':');
+    snprintf(root, sizeof(root), "%.*s:/", colon ? (int)(colon - path) : 4, colon ? path : "sdmc");
     *total = *free = 0;
-    if (statvfs(ROOT "/", &st) == 0) {
+    if (statvfs(root, &st) == 0) {
         *total = (u64)st.f_blocks * st.f_frsize;
         *free = (u64)st.f_bavail * st.f_frsize;
     }
@@ -535,7 +564,8 @@ static bool opGetStorageIDs(const Container* c) {
 static bool opGetStorageInfo(const Container* c) {
     if (c->p[0] != STORAGE_ID) return respond(c, RC_InvalidStorageID, 0, 0, 0, 0);
     u64 total, free;
-    storageSpace(&total, &free);
+    if (g_saves) total = free = 1ull << 30;   // each save has its own space; uploads check it
+    else storageSpace(ROOT, &total, &free);
     W w = datasetWriter();
     w16(&w, 0x0004);   // removable RAM
     w16(&w, 0x0002);   // generic hierarchical
@@ -543,7 +573,7 @@ static bool opGetStorageInfo(const Container* c) {
     w64(&w, total);
     w64(&w, free);
     w32(&w, 0xFFFFFFFFu);
-    wstr(&w, "SD Card");
+    wstr(&w, g_saves ? "Saves" : "SD Card");
     wstr(&w, "");
     return sendDataset(c, &w) && respond(c, RC_OK, 0, 0, 0, 0);
 }
@@ -593,6 +623,12 @@ static bool opGetNumObjects(const Container* c) {
 
 static bool statObj(u32 handle, const Obj** o, struct stat* st, char* path) {
     *o = objGet(handle);
+    if (*o && objIsProtected(handle)) {          // saves mode: the game and save folders
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFDIR;
+        path[0] = 0;
+        return true;
+    }
     if (!*o || !objPath(handle, path, OBJ_PATH_MAX)) return false;
     if (stat(path, st) == 0) return true;
     logFsDiag("stat", path, NULL);
@@ -607,7 +643,7 @@ static bool opGetObjectInfo(const Container* c) {
     W w = datasetWriter();
     w32(&w, STORAGE_ID);
     w16(&w, o->isDir ? FMT_Association : FMT_Undefined);
-    w16(&w, 0);                                         // protection
+    w16(&w, 0);                                         // protection (game/save folders are guarded per operation)
     u64 size = o->isDir ? 0 : (u64)st.st_size;
     w32(&w, size > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)size);
     w16(&w, 0); w32(&w, 0); w32(&w, 0); w32(&w, 0);     // thumb format/size/w/h
@@ -635,7 +671,7 @@ static bool getObjectRange(const Container* c, u32 handle, u64 offset, u64 max, 
     FILE* f = fopen(path, "rb");
     if (!f) return respond(c, RC_AccessDenied, 0, 0, 0, 0);
     setvbuf(f, NULL, _IONBF, 0);
-    if (!partial || n > (8u << 20)) logPrintf("GET %s (%.1f MiB)\n", path + 5, n / 1048576.0);
+    if (!partial || n > (8u << 20)) logPrintf("GET %s (%.1f MiB)\n", shown(path), n / 1048576.0);
     bool ioError;
     bool ok = sendFile(c, f, offset, n, &ioError);
     fclose(f);
@@ -647,11 +683,16 @@ static bool getObjectRange(const Container* c, u32 handle, u64 offset, u64 max, 
 static bool opDeleteObject(const Container* c) {
     u32 h = c->p[0];
     if (h == 0xFFFFFFFFu) return respond(c, RC_AccessDenied, 0, 0, 0, 0);
+    if (objGet(h) && objIsProtected(h)) {
+        logPrintf("DELETE refused: game and save folders are read-only\n");
+        return respond(c, RC_ObjectWriteProtected, 0, 0, 0, 0);
+    }
     char path[OBJ_PATH_MAX];
     if (!objGet(h) || !objPath(h, path, sizeof(path))) return respond(c, RC_InvalidObjectHandle, 0, 0, 0, 0);
-    logPrintf("DELETE %s\n", path + 5);
+    logPrintf("DELETE %s\n", shown(path));
     int rc = rmTree(path);
     objForget(h);
+    if (!savesCommit(path)) rc = -1;
     return respond(c, rc == 0 ? RC_OK : RC_GeneralError, 0, 0, 0, 0);
 }
 
@@ -659,6 +700,7 @@ static bool opDeleteObject(const Container* c) {
 // folder right away, a file that the following SendObject fills. `size` is
 // UINT64_MAX when the host did not say (4 GiB or more in SendObjectInfo).
 static bool beginSend(const Container* c, u32 parent, u16 format, u64 size, const char* name) {
+    if (objIsVirtual(parent)) return respond(c, RC_AccessDenied, 0, 0, 0, 0);   // only inside a save
     if (!validName(name) || objIsHidden(parent, name)) return respond(c, RC_InvalidParameter, 0, 0, 0, 0);
     char ppath[OBJ_PATH_MAX], path[OBJ_PATH_MAX];
     if (!objPath(parent, ppath, sizeof(ppath)) || !objJoin(path, sizeof(path), ppath, name))
@@ -666,15 +708,16 @@ static bool beginSend(const Container* c, u32 parent, u16 format, u64 size, cons
     bool isDir = format == FMT_Association;
 
     if (isDir) {
-        logPrintf("MKDIR %s\n", path + 5);
+        logPrintf("MKDIR %s\n", shown(path));
         if (mkdir(path, 0777) != 0 && errno != EEXIST) {
             logFsDiag("mkdir", path, NULL);
             return respond(c, RC_AccessDenied, 0, 0, 0, 0);
         }
+        if (!savesCommit(path)) return respond(c, RC_GeneralError, 0, 0, 0, 0);
         g_sendHandle = 0;
     } else {
         u64 total, free;
-        storageSpace(&total, &free);
+        storageSpace(path, &total, &free);
         if (size != UINT64_MAX && size > free) return respond(c, RC_StoreFull, 0, 0, 0, 0);
         FILE* f = fopen(path, "wb");
         if (!f) return respond(c, RC_AccessDenied, 0, 0, 0, 0);
@@ -789,40 +832,81 @@ typedef struct {
     s64 off;      // bytes written
     s64 size;     // current file size (>= off)
     Result rc;
+    const char* path;
+    FsFileSystem* fs;     // for reopening in a save
+    char fsPath[FS_MAX_PATH];
+    bool save;            // in a save: written empty-first and committed in steps
+    s64 committed;        // bytes already committed (saves)
+    s64 step;             // commit after this many bytes (saves.h savesWriteStep)
 } FileSink;
 
 // Make the file at least `end` bytes long, reserving up to GROW_STEP more
 // (never more than the free space). On failure the write that follows
 // extends the file itself (append mode) and reports a full card.
 static void sinkReserve(FileSink* s, s64 end) {
-    if (end <= s->size) return;
+    // Not in saves: their journal cannot hold a GiB of reserved space, and
+    // the files are small anyway. Append mode extends the file as it goes.
+    if (end <= s->size || savesIsSavePath(s->path)) return;
     u64 total, free;
-    storageSpace(&total, &free);
+    storageSpace(s->path, &total, &free);
     s64 want = end + (s64)GROW_STEP;
     if ((u64)(want - s->size) > free) want = s->size + (s64)free;
     if (want < end) return;
     if (R_SUCCEEDED(fsFileSetSize(&s->file, want))) s->size = want;
 }
 
-static bool fileSink(void* ctx, const u8* data, u32 len) {
-    FileSink* s = ctx;
+static bool sinkWrite(FileSink* s, const u8* data, u32 len) {
     sinkReserve(s, s->off + len);
     Result rc = fsFileWrite(&s->file, s->off, data, len, FsWriteOption_None);
     if (R_FAILED(rc)) { s->rc = rc; return false; }
     s->off += len;
     if (s->off > s->size) s->size = s->off;
+    if (s->save && s->off - s->committed >= s->step) {
+        // Commit needs the file closed; reopen to append the rest.
+        rc = fsFileFlush(&s->file);
+        fsFileClose(&s->file);
+        if (R_SUCCEEDED(rc) && !savesCommit(s->path)) rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+        if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(s->fs, s->fsPath, FsOpenMode_Write | FsOpenMode_Append, &s->file);
+        if (R_FAILED(rc)) {
+            s->rc = rc;
+            s->fs = NULL;    // the file is closed
+            return false;
+        }
+        s->committed = s->off;
+    }
+    return true;
+}
+
+static bool fileSink(void* ctx, const u8* data, u32 len) {
+    FileSink* s = ctx;
+    if (!s->save) return sinkWrite(s, data, len);
+    // In a save, never put more than a step in the journal before a commit.
+    while (len) {
+        s64 room = s->step - (s->off - s->committed);
+        u32 n = len < room ? len : (u32)room;
+        if (!sinkWrite(s, data, n)) return false;
+        data += n;
+        len -= n;
+    }
     return true;
 }
 
 // Create `path` for writing; `size` may be UINT64_MAX (4 GiB or more).
 static bool sinkOpen(FileSink* s, const char* path, u64 size) {
     memset(s, 0, sizeof(*s));
-    FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
-    const char* fp = strncmp(path, "sdmc:", 5) == 0 ? path + 5 : path;
-    char p[FS_MAX_PATH] = {0};
-    if (!fs || strlen(fp) >= sizeof(p)) return false;
-    memcpy(p, fp, strlen(fp) + 1);
-    s->size = size != UINT64_MAX ? (s64)size : 0;
+    s->path = path;
+    char* p = s->fsPath;
+    FsFileSystem* fs = fsOfPath(path, p);
+    if (!fs) return false;
+    s->fs = fs;
+    s->save = savesIsSavePath(path);
+    s->step = savesWriteStep(path);
+    if (s->save) {
+        u64 total, free;
+        storageSpace(path, &total, &free);
+        logPrintf("  save: %.1f of %.1f MiB free\n", free / 1048576.0, total / 1048576.0);
+    }
+    s->size = size != UINT64_MAX && !s->save ? (s64)size : 0;
     fsFsDeleteFile(fs, p);
     Result rc = fsFsCreateFile(fs, p, s->size, 0);
     if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(fs, p, FsOpenMode_Write | FsOpenMode_Append, &s->file);
@@ -832,6 +916,7 @@ static bool sinkOpen(FileSink* s, const char* path, u64 size) {
 
 // Close; trims the file to what was written.
 static void sinkClose(FileSink* s) {
+    if (!s->fs) return;   // a save commit failed and left the file closed
     Result rc = 0;
     if (s->size != s->off) rc = fsFileSetSize(&s->file, s->off);
     if (R_SUCCEEDED(rc)) rc = fsFileFlush(&s->file);
@@ -846,8 +931,8 @@ static bool opSendObject(const Container* c) {
     FileSink s;
     bool open = h && objGet(h) && objPath(h, path, sizeof(path)) && sinkOpen(&s, path, g_sendSize);
     if (open) {
-        if (g_sendSize != UINT64_MAX) logPrintf("PUT %s (%.1f MiB)\n", path + 5, g_sendSize / 1048576.0);
-        else logPrintf("PUT %s\n", path + 5);
+        if (g_sendSize != UINT64_MAX) logPrintf("PUT %s (%.1f MiB)\n", shown(path), g_sendSize / 1048576.0);
+        else logPrintf("PUT %s\n", shown(path));
     }
     u64 bytes = 0;
     u64 t0 = armTicksToNs(armGetSystemTick());
@@ -855,7 +940,7 @@ static bool opSendObject(const Container* c) {
     if (open) sinkClose(&s);
     u64 ns = armTicksToNs(armGetSystemTick()) - t0;
     if (!ok) {
-        if (open) { unlink(path); objForget(h); }
+        if (open) { unlink(path); objForget(h); savesCommit(path); }
         return false;
     }
     if (!open) return respond(c, RC_NoValidObjectInfo, 0, 0, 0, 0);
@@ -866,9 +951,16 @@ static bool opSendObject(const Container* c) {
         logPrintf("  write failed: rc 0x%x (module %d, desc %d)\n", s.rc, R_MODULE(s.rc), R_DESCRIPTION(s.rc));
         unlink(path);
         objForget(h);
+        savesCommit(path);
         // FS "not enough free space" is 2-30..2-45 on Horizon; report it as a full store.
         bool full = R_MODULE(s.rc) == 2 && R_DESCRIPTION(s.rc) >= 30 && R_DESCRIPTION(s.rc) <= 45;
         return respond(c, full ? RC_StoreFull : RC_GeneralError, 0, 0, 0, 0);
+    }
+    if (!savesCommit(path)) {                    // a save that cannot keep the file
+        unlink(path);
+        objForget(h);
+        savesCommit(path);
+        return respond(c, RC_StoreFull, 0, 0, 0, 0);
     }
     return respond(c, RC_OK, 0, 0, 0, 0);
 }
@@ -882,6 +974,8 @@ static bool opMoveObject(const Container* c) {
         const Obj* po = objGet(parent);
         if (!po || !po->isDir) return respond(c, RC_InvalidParentObject, 0, 0, 0, 0);
     }
+    // Saves mode: only within one save (across saves the rename fails).
+    if (objIsProtected(h) || objIsVirtual(parent)) return respond(c, RC_AccessDenied, 0, 0, 0, 0);
     char from[OBJ_PATH_MAX], ppath[OBJ_PATH_MAX], to[OBJ_PATH_MAX];
     if (!objPath(h, from, sizeof(from)) || !objPath(parent, ppath, sizeof(ppath)) ||
         !objJoin(to, sizeof(to), ppath, o->name))
@@ -893,13 +987,13 @@ static bool opMoveObject(const Container* c) {
         if (!po) break;
         p = po->parent;
     }
-    logPrintf("MOVE %s -> %s\n", from + 5, to + 5);
+    logPrintf("MOVE %s -> %s\n", shown(from), shown(to));
     if (rename(from, to) != 0) {
         logFsDiag("rename", from, to);
         return respond(c, RC_AccessDenied, 0, 0, 0, 0);
     }
     objMove(h, parent);
-    return respond(c, RC_OK, 0, 0, 0, 0);
+    return respond(c, savesCommit(to) ? RC_OK : RC_GeneralError, 0, 0, 0, 0);
 }
 
 static bool opGetObjectPropsSupported(const Container* c) {
@@ -945,7 +1039,7 @@ static bool opSetObjectPropValue(const Container* c) {
     u32 h = c->p[0];
     const Obj* o = objGet(h);
     if (!o) return respond(c, RC_InvalidObjectHandle, 0, 0, 0, 0);
-    if (c->p[1] != PR_ObjectFileName) return respond(c, RC_AccessDenied, 0, 0, 0, 0);
+    if (c->p[1] != PR_ObjectFileName || objIsProtected(h)) return respond(c, RC_AccessDenied, 0, 0, 0, 0);
     u32 off = 0;
     char name[768];
     if (!rstr(d, len, &off, name, sizeof(name)) || !validName(name) || objIsHidden(o->parent, name))
@@ -954,13 +1048,13 @@ static bool opSetObjectPropValue(const Container* c) {
     if (!objPath(h, from, sizeof(from)) || !objPath(o->parent, ppath, sizeof(ppath)) ||
         !objJoin(to, sizeof(to), ppath, name))
         return respond(c, RC_InvalidParameter, 0, 0, 0, 0);
-    logPrintf("RENAME %s -> %s\n", from + 5, name);
+    logPrintf("RENAME %s -> %s\n", shown(from), name);
     if (rename(from, to) != 0) {
         logFsDiag("rename", from, to);
         return respond(c, RC_AccessDenied, 0, 0, 0, 0);
     }
     objRename(h, name);
-    return respond(c, RC_OK, 0, 0, 0, 0);
+    return respond(c, savesCommit(to) ? RC_OK : RC_GeneralError, 0, 0, 0, 0);
 }
 
 // GetObjectPropList: properties of one object (depth 0) or of a folder's
@@ -1123,3 +1217,9 @@ void mtpReset(void) {
 }
 
 uint8_t* mtpCommandBuffer(void) { return g_cmd; }
+
+void mtpSetSavesMode(bool on) {
+    mtpReset();
+    g_saves = on;
+    objReset(on);
+}

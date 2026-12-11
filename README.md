@@ -26,6 +26,25 @@ the log scrolls below it.
 
 The `Nintendo` folder (system data and saves) is hidden and cannot be changed.
 
+### Game saves
+
+Press **X** (when no transfer is running) to show the games' saves instead of
+the SD card; press it again to go back. The storage is then called "Saves":
+
+```
+/<Game name> [title ID]/<save>/<the save's files>
+```
+
+A save folder is a user's save (named after the user), `Device`, or the
+game's cache storage (`Cache`, `Cache 2`, ...); ` (SD)` marks one kept on the
+SD card. Saves of games that are no longer installed are named by title ID.
+
+Inside a save, files can be downloaded, uploaded, deleted, renamed and moved,
+and folders made. Every change is committed to the save at once. The game
+and save folders themselves cannot be changed. Download a save's folder
+before changing it, as a backup, and change saves only while the game is not
+running.
+
 If the computer does not see the console, press **Y** to register the USB
 device again. The app also does this when it detects that the cable was pulled
 out. If the screen's `usb state` lines stay at `0`, the console sees no

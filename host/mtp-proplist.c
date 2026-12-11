@@ -179,7 +179,7 @@ static const char* str(const uint8_t* p, uint32_t* off, char* out, int cap) {
 
 typedef struct {
     uint32_t handle, parent, storage;
-    uint16_t format;
+    uint16_t format, protection;
     uint64_t size;
     char name[256], modified[32];
     int props;
@@ -215,6 +215,7 @@ static int parsePropList(const uint8_t* d, uint32_t len, Entry* e, int cap) {
         switch (pc) {
         case 0xDC01: x->storage = (uint32_t)v; break;
         case 0xDC02: x->format = (uint16_t)v; break;
+        case 0xDC03: x->protection = (uint16_t)v; break;
         case 0xDC04: x->size = v; break;
         case 0xDC07: snprintf(x->name, sizeof(x->name), "%s", s); break;
         case 0xDC09: snprintf(x->modified, sizeof(x->modified), "%s", s); break;
@@ -315,7 +316,7 @@ int main(int argc, char** argv) {
     if (n < 0) { printf("     rc 0x%04x\n", rc); return 1; }
     printf("     %s: %d objects, %u bytes\n", path, n, g_dataLen);
     for (int i = 0; i < n; i++) {
-        if (e[i].format == 0x3001) printf("%6u  %s/\n", e[i].handle, e[i].name);
+        if (e[i].format == 0x3001) printf("%6u  %s/%s\n", e[i].handle, e[i].name, e[i].protection ? "  [read-only]" : "");
         else printf("%6u  %s  (%llu bytes, %s)\n", e[i].handle, e[i].name, (unsigned long long)e[i].size, e[i].modified);
     }
 
@@ -327,7 +328,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < n; i++) {
         uint32_t pv[2] = { e[i].handle, 0xDC04 };
         uint64_t size = transact(0x9803, 2, pv, NULL) == 0x2001 ? rd64(g_data) : ~0ull;
-        if (e[i].props != 10 || e[i].parent != folder || e[i].storage != 0x00010001u || size != e[i].size) {
+        if (e[i].props != 10 || e[i].parent != folder || (e[i].storage != 0x00010001u && e[i].storage != 0x00020001u) || size != e[i].size) {
             printf("     mismatch: %s (props %d, parent %u, size %llu vs %llu)\n", e[i].name, e[i].props,
                    e[i].parent, (unsigned long long)e[i].size, (unsigned long long)size);
             good = 0;

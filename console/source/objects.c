@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include "objects.h"
 #include "log.h"
+#include "saves.h"
 
 static Obj* g_objs;          // handle h lives at g_objs[h - 1]
 static uint32_t g_count, g_cap;
@@ -15,6 +16,7 @@ static uint32_t* g_table;    // open addressing: handle or 0
 static uint32_t g_tableSize; // power of two
 static uint32_t g_tableUsed;
 static char g_root[16];
+static bool g_savesMode;   // the tree is games and saves (saves.h), not the SD card
 
 static uint32_t hashKey(uint32_t parent, const char* name) {
     uint32_t h = 2166136261u ^ parent;
@@ -59,6 +61,29 @@ void objInit(const char* rootPath) {
     snprintf(g_root, sizeof(g_root), "%s", rootPath);
 }
 
+void objReset(bool savesMode) {
+    for (uint32_t i = 0; i < g_count; i++) free(g_objs[i].name);
+    free(g_objs);
+    free(g_table);
+    g_objs = NULL;
+    g_table = NULL;
+    g_count = g_cap = g_tableSize = g_tableUsed = 0;
+    g_savesMode = savesMode;
+}
+
+static int depthOf(uint32_t handle) {
+    int d = 0;
+    for (uint32_t h = handle; h != OBJ_ROOT && d < 64; d++) {
+        const Obj* o = objGet(h);
+        if (!o) return -1;
+        h = o->parent;
+    }
+    return d;
+}
+
+bool objIsVirtual(uint32_t handle) { return g_savesMode && depthOf(handle) <= 1; }
+bool objIsProtected(uint32_t handle) { return g_savesMode && depthOf(handle) <= 2; }
+
 const Obj* objGet(uint32_t handle) {
     if (handle == 0 || handle > g_count) return NULL;
     const Obj* o = &g_objs[handle - 1];
@@ -75,9 +100,20 @@ bool objPath(uint32_t handle, char* out, int outSize) {
         parts[n++] = o->name;
         h = o->parent;
     }
-    int len = snprintf(out, outSize, "%s", g_root);
-    if (n == 0) len += snprintf(out + len, outSize - len, "/");
-    for (int i = n - 1; i >= 0 && len < outSize; i--)
+    int len, top = n - 1;
+    if (g_savesMode && n >= 2) {
+        // parts[n-1] is the game, parts[n-2] the save: the rest is inside it.
+        int game = savesFindGame(parts[n - 1]);
+        if (!savesRoot(game, savesFindSave(game, parts[n - 2]), out, outSize)) { out[0] = 0; return false; }
+        len = (int)strlen(out) - 1;              // drop the root's '/'; parts add their own
+        if (n == 2) len++;
+        top = n - 3;
+    } else {
+        // In saves mode the root and game folders are only names ("saves:/...").
+        len = snprintf(out, outSize, "%s", g_savesMode ? "saves:" : g_root);
+        if (n == 0) len += snprintf(out + len, outSize - len, "/");
+    }
+    for (int i = top; i >= 0 && len < outSize; i--)
         len += snprintf(out + len, outSize - len, "/%s", parts[i]);
     if (len >= outSize) { out[0] = 0; return false; }
     return true;
@@ -104,6 +140,7 @@ uint32_t objIntern(uint32_t parent, const char* name, bool isDir) {
 
 bool objIsHidden(uint32_t parent, const char* name) {
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return true;
+    if (g_savesMode) return false;
     // System data (saves, installed content). Never expose it for deletion.
     return parent == OBJ_ROOT && strcasecmp(name, "Nintendo") == 0;
 }
@@ -118,7 +155,27 @@ static void vecPush(Vec* v, uint32_t x) {
     v->v[v->n++] = x;
 }
 
+// The root (games) and a game's folder (its saves) come from saves.c.
+static bool listVirtual(uint32_t parent, Vec* out, Vec* dirs) {
+    int game = -1, n;
+    if (parent == OBJ_ROOT) {
+        n = savesGameCount();
+    } else {
+        game = savesFindGame(objGet(parent)->name);
+        if (game < 0) return false;
+        n = savesSaveCount(game);
+    }
+    for (int i = 0; i < n; i++) {
+        uint32_t h = objIntern(parent, game < 0 ? savesGameName(i) : savesSaveName(game, i), true);
+        if (!h) continue;
+        vecPush(out, h);
+        if (dirs) vecPush(dirs, h);
+    }
+    return true;
+}
+
 static bool listOne(uint32_t parent, Vec* out, Vec* dirs) {
+    if (objIsVirtual(parent)) return listVirtual(parent, out, dirs);
     char path[OBJ_PATH_MAX];
     if (!objPath(parent, path, sizeof(path))) return false;
     DIR* d = opendir(path);
