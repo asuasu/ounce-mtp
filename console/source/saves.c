@@ -84,28 +84,77 @@ static void compressedTitle(const NacpStruct* nacp, char* out, size_t outSize) {
     free(langs);
 }
 
-static void gameName(u64 id, char* out, size_t outSize) {
-    char title[0x300] = "";   // room for ": " -> " - "
-    if (g_nsOk) {
-        NsApplicationControlData* d = malloc(sizeof(*d));
-        u64 size = 0;
-        if (d && R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, id, d, sizeof(*d), &size)) &&
-            size >= sizeof(d->nacp)) {
-            if (d->nacp.titles_data_format == 0) {
-                NacpLanguageEntry* e = NULL;
-                if (R_SUCCEEDED(nacpGetLanguageEntry(&d->nacp, &e)) && e && e->name[0])
-                    snprintf(title, sizeof(title), "%s", e->name);
-                for (int i = 0; !title[0] && i < 16; i++)   // else any language that has a name
-                    if (d->nacp.lang_data.lang[i].name[0])
-                        snprintf(title, sizeof(title), "%s", d->nacp.lang_data.lang[i].name);
-            } else {
-                compressedTitle(&d->nacp, title, sizeof(title));
-            }
-        }
-        free(d);
+// Control data is a 0x4000-byte NACP followed by the icon. Some Switch 2
+// games' control data is larger than NsApplicationControlData, and ns then
+// fails the whole call (0x5010) instead of returning the NACP, so the buffer
+// is bigger than that struct.
+#define CONTROL_BUF (1u << 20)
+
+// One attempt: 0 if it gave control data (NACP in d), else the result.
+static Result controlData(int how, u64 id, NsApplicationControlData* d, u64* size) {
+    u32 unk = 0;
+    switch (how) {
+    case 0: return nsGetApplicationControlData(NsApplicationControlSource_Storage, id, d, CONTROL_BUF, size);
+    case 1: return nsGetApplicationControlData2(NsApplicationControlSource_Storage, id, d, CONTROL_BUF, 0, 0, size, &unk);
+    case 2: return nsGetApplicationControlData2(NsApplicationControlSource_Storage, id, d, CONTROL_BUF, 1, 0, size, &unk);
+    default: return nsGetApplicationControlData2(NsApplicationControlSource_Storage, id, d, CONTROL_BUF, 0, 1, size, &unk);
     }
-    cleanName(title, 110);
-    if (title[0]) snprintf(out, outSize, "%s [%016lX]", title, id);
+}
+
+// The game's name from its control data, or "" (with the last ns result in *rc).
+static void titleOf(u64 id, char* title, size_t titleSize, Result* rc) {
+    title[0] = 0;
+    *rc = 0;
+    if (!g_nsOk) return;
+    NsApplicationControlData* d = malloc(CONTROL_BUF);
+    if (!d) return;
+    for (int how = 0; !title[0] && how < 4; how++) {
+        u64 size = 0;
+        memset(&d->nacp, 0, sizeof(d->nacp));
+        *rc = controlData(how, id, d, &size);
+        if (R_FAILED(*rc) || size < sizeof(d->nacp)) {
+            logPrintf("saves: %016lX: control data (way %d): rc 0x%x (module %d, desc %d), %lu bytes\n", id, how, *rc,
+                      R_MODULE(*rc), R_DESCRIPTION(*rc), size);
+            if (R_SUCCEEDED(*rc)) *rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+            continue;
+        }
+        if (d->nacp.titles_data_format == 0) {
+            NacpLanguageEntry* e = NULL;
+            if (R_SUCCEEDED(nacpGetLanguageEntry(&d->nacp, &e)) && e && e->name[0])
+                snprintf(title, titleSize, "%s", e->name);
+            for (int i = 0; !title[0] && i < 16; i++)   // else any language that has a name
+                if (d->nacp.lang_data.lang[i].name[0])
+                    snprintf(title, titleSize, "%s", d->nacp.lang_data.lang[i].name);
+        } else {
+            compressedTitle(&d->nacp, title, titleSize);
+        }
+        if (!title[0])
+            logPrintf("saves: %016lX: control data (way %d, %lu bytes, format %d) has no name\n", id, how, size,
+                      d->nacp.titles_data_format);
+        else if (how)
+            logPrintf("saves: %016lX: named by way %d (%lu bytes)\n", id, how, size);
+    }
+    free(d);
+}
+
+// Names come from the installed game only. A save left behind by a Switch 1
+// game (01...) is named after its installed Switch 2 Edition (04..., the
+// same ID otherwise), and the other way round.
+static void gameName(u64 id, char* out, size_t outSize) {
+    char title[0x300];   // room for ": " -> " - "
+    Result rc;
+    titleOf(id, title, sizeof(title), &rc);
+    const char* tag = "";
+    u8 top = id >> 56;
+    if (!title[0] && (top == 0x01 || top == 0x04)) {
+        u64 other = (id & 0x00FFFFFFFFFFFFFFull) | ((u64)(top == 0x01 ? 0x04 : 0x01) << 56);
+        Result orc;
+        titleOf(other, title, sizeof(title), &orc);
+        if (title[0]) tag = top == 0x01 ? " (Switch 1)" : " (Switch 2)";
+    }
+    if (!title[0]) logPrintf("saves: no name for %016lX (not installed? ns rc 0x%x)\n", id, rc);
+    cleanName(title, 100);
+    if (title[0]) snprintf(out, outSize, "%.100s%s [%016lX]", title, tag, id);
     else snprintf(out, outSize, "%016lX", id);
 }
 
