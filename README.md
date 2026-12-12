@@ -36,7 +36,7 @@ the SD card; press it again to go back. The storage is then called "Saves":
 ```
 
 A save folder is a user's save (named after the user), `Device`, or the
-game's cache storage (`Cache`, `Cache 2`, ...); ` (SD)` marks one kept on the
+game's cache storage (`Cache 0`, `Cache 1`, ...); ` (SD)` marks one kept on the
 SD card. Saves of games that are no longer installed are named by title ID.
 
 Inside a save, files can be downloaded, uploaded, deleted, renamed and moved,
@@ -47,11 +47,12 @@ storage folder can be deleted.
 Download a save's folder before changing it, as a backup, and change saves
 only while the game is not running.
 
-Each game folder also has a `Create cache storage` folder with the files
-`1 GB`, `2.5 GB` and `5 GB`. Downloading one creates a cache storage of that
-size for the game on the SD card (at the next free index); the downloaded
-file is one line saying which cache was created, or why not. Reopen the
-game's folder to see the new cache.
+Each game folder also has a `Create cache storage` folder with one file per
+size, named after the cache it creates: `1 GB (Cache 2)`, `2.5 GB (Cache 2)`
+and `5 GB (Cache 2)` when the next free index is 2. Downloading one creates
+that cache storage on the SD card; the downloaded file is one line saying
+which cache was created, or why not. Refresh the folders to see the new
+cache and the next files.
 
 If the computer does not see the console, press **Y** to register the USB
 device again. The app also does this when it detects that the cable was pulled

@@ -627,7 +627,10 @@ static bool statObj(u32 handle, const Obj** o, struct stat* st, char* path) {
     if (*o && objIsProtected(handle)) {          // saves mode: game and save folders, create files
         memset(st, 0, sizeof(*st));
         st->st_mode = (*o)->isDir ? S_IFDIR : S_IFREG;
-        if (!(*o)->isDir) st->st_size = CREATE_REPLY;
+        if (!(*o)->isDir) {                      // dated now, so a client never sees a cached copy as current
+            st->st_size = CREATE_REPLY;
+            st->st_mtime = time(NULL);
+        }
         path[0] = 0;
         return true;
     }
@@ -684,7 +687,10 @@ static bool getCreateFile(const Container* c, int game, s64 cacheSize, u64 offse
 static bool getObjectRange(const Container* c, u32 handle, u64 offset, u64 max, bool partial) {
     int game;
     s64 cacheSize;
-    if (objCreateCacheOf(handle, &game, &cacheSize)) return getCreateFile(c, game, cacheSize, offset, max, partial);
+    if (objCreateCacheOf(handle, &game, &cacheSize)) {
+        objCreateCacheUsed(handle);
+        return getCreateFile(c, game, cacheSize, offset, max, partial);
+    }
     const Obj* o;
     struct stat st;
     char path[OBJ_PATH_MAX];

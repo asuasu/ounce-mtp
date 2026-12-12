@@ -14,6 +14,7 @@ typedef struct {
     char*    name;
     bool     isDir;
     bool     valid;
+    bool     used;     // saves mode: a "Create cache storage" file that was downloaded
 } Obj;
 
 void        objInit(const char* rootPath);   // e.g. "sdmc:"
@@ -28,6 +29,9 @@ bool        objIsProtected(uint32_t handle);
 bool        objSaveOf(uint32_t handle, int* game, int* save);
 /// Saves mode: if `handle` is a "Create cache storage" file, its game and size.
 bool        objCreateCacheOf(uint32_t handle, int* game, int64_t* size);
+/// A "Create cache storage" file was downloaded: the next listing gives it a
+/// new handle.
+void        objCreateCacheUsed(uint32_t handle);
 const Obj*  objGet(uint32_t handle);          // NULL if unknown/deleted
 /// Full path ("sdmc:/a/b"); OBJ_ROOT gives the root ("sdmc:/"). In saves
 /// mode a path inside a save is "svN:/a/b" (the save is mounted on demand);

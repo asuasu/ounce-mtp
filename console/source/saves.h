@@ -35,6 +35,8 @@ bool savesDeleteCache(int game, int save);
 /// Create a cache storage of `size` bytes for `game` (on the SD card) and
 /// scan again; its folder name goes to `name`.
 bool savesCreateCache(int game, s64 size, char* name, int nameSize);
+/// The cache index savesCreateCache would use for `game` (the lowest free one).
+int  savesNextCacheIndex(int game);
 /// Most bytes to write to the save that `path` is in between commits (it
 /// keeps uncommitted changes in a journal of fixed size).
 s64  savesWriteStep(const char* path);

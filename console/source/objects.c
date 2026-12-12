@@ -122,11 +122,15 @@ bool objSaveOf(uint32_t handle, int* game, int* save) {
     return *save >= 0;
 }
 
+void objCreateCacheUsed(uint32_t handle) {
+    if (handle >= 1 && handle <= g_count) g_objs[handle - 1].used = true;
+}
+
 bool objCreateCacheOf(uint32_t handle, int* game, s64* size) {
     const char* c[3];
     if (!g_savesMode || chainOf(handle, c, 3) != 3 || strcmp(c[1], CREATE_DIR) != 0) return false;
     for (int i = 0; i < N_SIZES; i++)
-        if (strcmp(c[2], k_sizes[i].name) == 0) {
+        if (strncmp(c[2], k_sizes[i].name, strlen(k_sizes[i].name)) == 0 && strncmp(c[2] + strlen(k_sizes[i].name), " (", 2) == 0) {
             *game = savesFindGame(c[0]);
             *size = k_sizes[i].size;
             return *game >= 0;
@@ -184,6 +188,7 @@ uint32_t objIntern(uint32_t parent, const char* name, bool isDir) {
     o->name = strdup(name);
     o->isDir = isDir;
     o->valid = true;
+    o->used = false;
     tableInsert(g_count);
     return g_count;
 }
@@ -226,8 +231,16 @@ static bool listVirtual(uint32_t parent, Vec* out, Vec* dirs) {
         for (int i = 0; i < savesSaveCount(game); i++) pushDir(parent, savesSaveName(game, i), out, dirs);
         pushDir(parent, CREATE_DIR, out, dirs);
     } else if (depth == 2) {                           // the create folder: one file per size
+        // Named after the cache a download creates ("1 GB (Cache 4)"), so
+        // the name changes once that cache exists: clients that cache
+        // downloads by name or handle then see a new file.
+        int next = savesNextCacheIndex(game);
         for (int i = 0; i < N_SIZES; i++) {
-            uint32_t h = objIntern(parent, k_sizes[i].name, false);
+            char name[48];
+            snprintf(name, sizeof(name), "%s (Cache %d)", k_sizes[i].name, next);
+            uint32_t h = tableFind(parent, name);
+            if (h && g_objs[h - 1].used) objForget(h);   // downloaded, yet still the next index (it failed)
+            h = objIntern(parent, name, false);
             if (h) vecPush(out, h);
         }
     }

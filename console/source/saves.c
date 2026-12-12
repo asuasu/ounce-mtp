@@ -258,7 +258,6 @@ int savesScan(void) {
         char base[80];
         if (s->attr.save_data_type == FsSaveDataType_Account) userName(s->attr.uid, base, sizeof(base));
         else if (s->attr.save_data_type == FsSaveDataType_Device) snprintf(base, sizeof(base), "Device");
-        else if (s->attr.save_data_index == 0) snprintf(base, sizeof(base), "Cache");
         else snprintf(base, sizeof(base), "Cache %u", s->attr.save_data_index);
         if (s->space == FsSaveDataSpaceId_SdUser) strncat(base, " (SD)", sizeof(base) - strlen(base) - 1);
         // Two users with the same nickname get " (2)", " (3)", ...
@@ -399,14 +398,9 @@ bool savesDeleteCache(int game, int save) {
     return true;
 }
 
-bool savesCreateCache(int game, s64 size, char* name, int nameSize) {
-    if (game < 0 || game >= g_nGames) return false;
-    u64 app = g_games[game].appId;
-    char gname[160];
-    snprintf(gname, sizeof(gname), "%s", g_games[game].name);
-
-    // The lowest cache index this game has free on the SD card.
-    u16 index = 0;
+int savesNextCacheIndex(int game) {
+    if (game < 0 || game >= g_nGames) return 0;
+    int index = 0;
     for (bool used = true; used; ) {
         used = false;
         for (int i = 0; i < g_games[game].count; i++) {
@@ -415,6 +409,16 @@ bool savesCreateCache(int game, s64 size, char* name, int nameSize) {
                 s->attr.save_data_index == index) { used = true; index++; break; }
         }
     }
+    return index;
+}
+
+bool savesCreateCache(int game, s64 size, char* name, int nameSize) {
+    if (game < 0 || game >= g_nGames) return false;
+    u64 app = g_games[game].appId;
+    char gname[160];
+    snprintf(gname, sizeof(gname), "%s", g_games[game].name);
+
+    u16 index = (u16)savesNextCacheIndex(game);
 
     // Journal size and the highest index the game uses, from its NACP.
     s64 journal = 32ll << 20;
