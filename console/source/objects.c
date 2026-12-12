@@ -82,16 +82,14 @@ static int depthOf(uint32_t handle) {
 }
 
 // Saves mode: each game folder has a "Create cache storage" folder with one
-// folder per size; listing a size folder creates a cache storage of that
-// size (once per game and size while the app runs) and shows the result as
-// a folder inside it.
+// file per size; downloading a file creates a cache storage of that size
+// (mtp.c). Downloads are explicit, unlike listings, which some clients do
+// ahead of time.
 #define CREATE_DIR "Create cache storage"
 static const struct { const char* name; s64 size; } k_sizes[] = {
     { "1 GB", 1ll << 30 }, { "2.5 GB", 5ll << 29 }, { "5 GB", 5ll << 30 },
 };
-#define MAX_CREATED 64
-static struct { char game[160]; int size; char result[128]; } g_created[MAX_CREATED];
-static int g_nCreated;
+#define N_SIZES (int)(sizeof(k_sizes) / sizeof(k_sizes[0]))
 
 // Names from the root down: out[0] is the game. Returns the depth, or -1.
 static int chainOf(uint32_t handle, const char** out, int max) {
@@ -124,19 +122,16 @@ bool objSaveOf(uint32_t handle, int* game, int* save) {
     return *save >= 0;
 }
 
-// The folder shown inside a size folder; creates the cache the first time.
-static const char* createResult(const char* gameName, int size) {
-    for (int i = 0; i < g_nCreated; i++)
-        if (g_created[i].size == size && strcmp(g_created[i].game, gameName) == 0) return g_created[i].result;
-    if (g_nCreated == MAX_CREATED) return "Not created (too many this session)";
-    char name[96];
-    bool ok = savesCreateCache(savesFindGame(gameName), k_sizes[size].size, name, sizeof(name));
-    int i = g_nCreated++;
-    snprintf(g_created[i].game, sizeof(g_created[i].game), "%s", gameName);
-    g_created[i].size = size;
-    if (ok) snprintf(g_created[i].result, sizeof(g_created[i].result), "Created %s", name);
-    else snprintf(g_created[i].result, sizeof(g_created[i].result), "Not created (see the console log)");
-    return g_created[i].result;
+bool objCreateCacheOf(uint32_t handle, int* game, s64* size) {
+    const char* c[3];
+    if (!g_savesMode || chainOf(handle, c, 3) != 3 || strcmp(c[1], CREATE_DIR) != 0) return false;
+    for (int i = 0; i < N_SIZES; i++)
+        if (strcmp(c[2], k_sizes[i].name) == 0) {
+            *game = savesFindGame(c[0]);
+            *size = k_sizes[i].size;
+            return *game >= 0;
+        }
+    return false;
 }
 
 const Obj* objGet(uint32_t handle) {
@@ -230,13 +225,13 @@ static bool listVirtual(uint32_t parent, Vec* out, Vec* dirs) {
     if (depth == 1) {                                  // a game: its saves, and the create folder
         for (int i = 0; i < savesSaveCount(game); i++) pushDir(parent, savesSaveName(game, i), out, dirs);
         pushDir(parent, CREATE_DIR, out, dirs);
-    } else if (depth == 2) {                           // the create folder: the sizes
-        for (size_t i = 0; i < sizeof(k_sizes) / sizeof(k_sizes[0]); i++) pushDir(parent, k_sizes[i].name, out, dirs);
-    } else if (depth == 3) {                           // a size: create, show the result
-        for (size_t i = 0; i < sizeof(k_sizes) / sizeof(k_sizes[0]); i++)
-            if (strcmp(c[2], k_sizes[i].name) == 0) pushDir(parent, createResult(c[0], (int)i), out, dirs);
+    } else if (depth == 2) {                           // the create folder: one file per size
+        for (int i = 0; i < N_SIZES; i++) {
+            uint32_t h = objIntern(parent, k_sizes[i].name, false);
+            if (h) vecPush(out, h);
+        }
     }
-    return true;                                       // depth 4: the result folder is empty
+    return true;
 }
 
 static bool listOne(uint32_t parent, Vec* out, Vec* dirs) {

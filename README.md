@@ -44,14 +44,14 @@ and folders made. Every change is committed to the save at once. Game and
 save folders cannot be deleted, renamed or moved, except that a whole cache
 storage folder can be deleted.
 
-Each game folder also has a `Create cache storage` folder with `1 GB`,
-`2.5 GB` and `5 GB` folders in it. Opening one of them creates a cache
-storage of that size for the game on the SD card (at the next free index),
-and shows a `Created Cache N (SD)` folder; reopen the game's folder to see
-the new cache. Each size is created at most once per game while the app
-runs, since some clients list folders before they are opened. Download a save's folder
-before changing it, as a backup, and change saves only while the game is not
-running.
+Download a save's folder before changing it, as a backup, and change saves
+only while the game is not running.
+
+Each game folder also has a `Create cache storage` folder with the files
+`1 GB`, `2.5 GB` and `5 GB`. Downloading one creates a cache storage of that
+size for the game on the SD card (at the next free index); the downloaded
+file is one line saying which cache was created, or why not. Reopen the
+game's folder to see the new cache.
 
 If the computer does not see the console, press **Y** to register the USB
 device again. The app also does this when it detects that the cable was pulled

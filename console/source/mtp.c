@@ -97,6 +97,7 @@
 #define DPR_FriendlyName    0xD402
 
 static bool g_saves;   // the storage is the games' saves (saves.h), not the SD card
+#define CREATE_REPLY 64   // size of a "Create cache storage" file
 #define STORAGE_ID (g_saves ? 0x00020001u : 0x00010001u)
 #define ROOT       "sdmc:"
 #define DEVICE_NAME "Nintendo Switch 2"
@@ -623,9 +624,10 @@ static bool opGetNumObjects(const Container* c) {
 
 static bool statObj(u32 handle, const Obj** o, struct stat* st, char* path) {
     *o = objGet(handle);
-    if (*o && objIsProtected(handle)) {          // saves mode: the game and save folders
+    if (*o && objIsProtected(handle)) {          // saves mode: game and save folders, create files
         memset(st, 0, sizeof(*st));
-        st->st_mode = S_IFDIR;
+        st->st_mode = (*o)->isDir ? S_IFDIR : S_IFREG;
+        if (!(*o)->isDir) st->st_size = CREATE_REPLY;
         path[0] = 0;
         return true;
     }
@@ -660,7 +662,29 @@ static bool opGetObjectInfo(const Container* c) {
     return sendDataset(c, &w) && respond(c, RC_OK, 0, 0, 0, 0);
 }
 
+// A "Create cache storage" file: each download creates a cache storage (a
+// download in pieces creates it on the first one) and returns one line,
+// padded to CREATE_REPLY bytes, saying what happened.
+static bool getCreateFile(const Container* c, int game, s64 cacheSize, u64 offset, u64 max, bool partial) {
+    static char reply[CREATE_REPLY + 1];
+    if (offset == 0 || !reply[0]) {
+        char name[48], line[CREATE_REPLY + 1];
+        if (savesCreateCache(game, cacheSize, name, sizeof(name))) snprintf(line, sizeof(line), "Created %s", name);
+        else snprintf(line, sizeof(line), "Not created: see the console log");
+        snprintf(reply, sizeof(reply), "%-*.*s\n", CREATE_REPLY - 1, CREATE_REPLY - 1, line);
+    }
+    u64 n = offset >= CREATE_REPLY ? 0 : CREATE_REPLY - offset;
+    if (partial && n > max) n = max;
+    W w = datasetWriter();
+    wput(&w, reply + offset, (u32)n);
+    if (!sendDataset(c, &w)) return false;
+    return partial ? respond(c, RC_OK, 1, (u32)n, 0, 0) : respond(c, RC_OK, 0, 0, 0, 0);
+}
+
 static bool getObjectRange(const Container* c, u32 handle, u64 offset, u64 max, bool partial) {
+    int game;
+    s64 cacheSize;
+    if (objCreateCacheOf(handle, &game, &cacheSize)) return getCreateFile(c, game, cacheSize, offset, max, partial);
     const Obj* o;
     struct stat st;
     char path[OBJ_PATH_MAX];
