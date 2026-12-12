@@ -24,6 +24,8 @@ void        objReset(bool savesMode);
 bool        objIsVirtual(uint32_t handle);
 /// Saves mode: the root, game and save folders, which cannot be changed.
 bool        objIsProtected(uint32_t handle);
+/// Saves mode: if `handle` is a save's folder, its game and save (saves.h).
+bool        objSaveOf(uint32_t handle, int* game, int* save);
 const Obj*  objGet(uint32_t handle);          // NULL if unknown/deleted
 /// Full path ("sdmc:/a/b"); OBJ_ROOT gives the root ("sdmc:/"). In saves
 /// mode a path inside a save is "svN:/a/b" (the save is mounted on demand);

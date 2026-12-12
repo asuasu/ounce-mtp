@@ -683,8 +683,15 @@ static bool getObjectRange(const Container* c, u32 handle, u64 offset, u64 max, 
 static bool opDeleteObject(const Container* c) {
     u32 h = c->p[0];
     if (h == 0xFFFFFFFFu) return respond(c, RC_AccessDenied, 0, 0, 0, 0);
+    int game, save;
+    if (objGet(h) && objSaveOf(h, &game, &save) && savesIsCache(game, save)) {   // a whole cache storage
+        logPrintf("DELETE cache storage %s / %s\n", savesGameName(game), savesSaveName(game, save));
+        bool ok = savesDeleteCache(game, save);
+        if (ok) objForget(h);
+        return respond(c, ok ? RC_OK : RC_GeneralError, 0, 0, 0, 0);
+    }
     if (objGet(h) && objIsProtected(h)) {
-        logPrintf("DELETE refused: game and save folders are read-only\n");
+        logPrintf("DELETE refused: game and save folders are protected\n");
         return respond(c, RC_ObjectWriteProtected, 0, 0, 0, 0);
     }
     char path[OBJ_PATH_MAX];

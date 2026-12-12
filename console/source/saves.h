@@ -28,6 +28,13 @@ int  savesFindSave(int game, const char* name);
 bool savesRoot(int game, int save, char* out, int outSize);
 /// Commit the save that `path` ("svN:/...") is in. Paths elsewhere succeed.
 bool savesCommit(const char* path);
+/// Is this save a cache storage (which may be deleted and created here)?
+bool savesIsCache(int game, int save);
+/// Delete a cache storage and scan again (indexes change).
+bool savesDeleteCache(int game, int save);
+/// Create a cache storage of `size` bytes for `game` (on the SD card) and
+/// scan again; its folder name goes to `name`.
+bool savesCreateCache(int game, s64 size, char* name, int nameSize);
 /// Most bytes to write to the save that `path` is in between commits (it
 /// keeps uncommitted changes in a journal of fixed size).
 s64  savesWriteStep(const char* path);

@@ -40,8 +40,16 @@ game's cache storage (`Cache`, `Cache 2`, ...); ` (SD)` marks one kept on the
 SD card. Saves of games that are no longer installed are named by title ID.
 
 Inside a save, files can be downloaded, uploaded, deleted, renamed and moved,
-and folders made. Every change is committed to the save at once. The game
-and save folders themselves cannot be changed. Download a save's folder
+and folders made. Every change is committed to the save at once. Game and
+save folders cannot be deleted, renamed or moved, except that a whole cache
+storage folder can be deleted.
+
+Each game folder also has a `Create cache storage` folder with `1 GB`,
+`2.5 GB` and `5 GB` folders in it. Opening one of them creates a cache
+storage of that size for the game on the SD card (at the next free index),
+and shows a `Created Cache N (SD)` folder; reopen the game's folder to see
+the new cache. Each size is created at most once per game while the app
+runs, since some clients list folders before they are opened. Download a save's folder
 before changing it, as a backup, and change saves only while the game is not
 running.
 

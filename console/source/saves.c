@@ -380,3 +380,84 @@ bool savesCommit(const char* path) {
     }
     return true;
 }
+
+bool savesIsCache(int game, int save) {
+    if (save < 0 || save >= savesSaveCount(game)) return false;
+    return g_saves[g_games[game].first + save].attr.save_data_type == FsSaveDataType_Cache;
+}
+
+bool savesDeleteCache(int game, int save) {
+    if (!savesIsCache(game, save)) return false;
+    Save* s = &g_saves[g_games[game].first + save];
+    if (s->slot >= 0) unmountSlot(s->slot);
+    Result rc = fsDeleteSaveDataFileSystemBySaveDataSpaceId(s->space, s->id);
+    if (R_FAILED(rc)) {
+        logPrintf("  delete failed: rc 0x%x (module %d, desc %d)\n", rc, R_MODULE(rc), R_DESCRIPTION(rc));
+        return false;
+    }
+    savesScan();
+    return true;
+}
+
+bool savesCreateCache(int game, s64 size, char* name, int nameSize) {
+    if (game < 0 || game >= g_nGames) return false;
+    u64 app = g_games[game].appId;
+    char gname[160];
+    snprintf(gname, sizeof(gname), "%s", g_games[game].name);
+
+    // The lowest cache index this game has free on the SD card.
+    u16 index = 0;
+    for (bool used = true; used; ) {
+        used = false;
+        for (int i = 0; i < g_games[game].count; i++) {
+            const Save* s = &g_saves[g_games[game].first + i];
+            if (s->attr.save_data_type == FsSaveDataType_Cache && s->space == FsSaveDataSpaceId_SdUser &&
+                s->attr.save_data_index == index) { used = true; index++; break; }
+        }
+    }
+
+    // Journal size and the highest index the game uses, from its NACP.
+    s64 journal = 32ll << 20;
+    int indexMax = -1;
+    NsApplicationControlData* d = g_nsOk ? malloc(CONTROL_BUF) : NULL;
+    u64 got = 0;
+    if (d && R_SUCCEEDED(controlData(0, app, d, &got)) && got >= sizeof(d->nacp)) {
+        if (d->nacp.cache_storage_journal_size) journal = d->nacp.cache_storage_journal_size;
+        indexMax = d->nacp.cache_storage_index_max;
+    }
+    free(d);
+    if (indexMax >= 0 && index > indexMax)
+        logPrintf("  note: the game uses cache indexes up to %d; this one is %u\n", indexMax, index);
+
+    FsSaveDataAttribute attr = {0};
+    attr.application_id = app;
+    attr.save_data_type = FsSaveDataType_Cache;
+    attr.save_data_rank = FsSaveDataRank_Primary;
+    attr.save_data_index = index;
+    FsSaveDataCreationInfo ci = {0};
+    ci.save_data_size = size;
+    ci.journal_size = journal;
+    ci.available_size = 0x4000;
+    ci.owner_id = app;
+    ci.save_data_space_id = FsSaveDataSpaceId_SdUser;
+    FsSaveDataMetaInfo meta = {0};
+    logPrintf("CREATE cache %u for %s: %.1f GiB, journal %.0f MiB\n", index, gname, size / 1073741824.0,
+              journal / 1048576.0);
+    Result rc = fsCreateSaveDataFileSystem(&attr, &ci, &meta);
+    if (R_FAILED(rc)) {
+        logPrintf("  create failed: rc 0x%x (module %d, desc %d)\n", rc, R_MODULE(rc), R_DESCRIPTION(rc));
+        return false;
+    }
+    savesScan();
+    int g = savesFindGame(gname);
+    for (int i = 0; i < savesSaveCount(g); i++) {
+        const Save* s = &g_saves[g_games[g].first + i];
+        if (s->attr.save_data_type == FsSaveDataType_Cache && s->space == FsSaveDataSpaceId_SdUser &&
+            s->attr.save_data_index == index) {
+            snprintf(name, nameSize, "%s", s->name);
+            return true;
+        }
+    }
+    snprintf(name, nameSize, "Cache %u (SD)", index);
+    return true;
+}
