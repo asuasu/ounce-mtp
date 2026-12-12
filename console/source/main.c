@@ -9,7 +9,7 @@
 #include "saves.h"
 #include "usb.h"
 
-#define APP_TITLE   "ounce-mtp 0.0.3: SD card over USB (MTP)"
+#define APP_TITLE   "ounce-mtp 0.0.4: SD card over USB (MTP)"
 #define HEADER_ROWS 5
 
 //---------------------------------------------------------------------------
