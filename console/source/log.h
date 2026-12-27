@@ -7,6 +7,8 @@
 
 void logOpen(void);
 void logClose(void);
+// True when something was printed since the last call: the screen needs a redraw.
+bool logTakeDirty(void);
 void logPrintf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 /// Log errno and what the FS service reports for a path whose stdio operation
 /// failed. Read-only: it never retries the operation.

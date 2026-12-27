@@ -9,7 +9,7 @@
 #include "saves.h"
 #include "usb.h"
 
-#define APP_TITLE   "ounce-mtp 0.0.4: SD card over USB (MTP)"
+#define APP_TITLE   "ounce-mtp 0.0.5: SD card over USB (MTP)"
 #define HEADER_ROWS 5
 
 //---------------------------------------------------------------------------
@@ -127,6 +127,7 @@ int main(int argc, char** argv) {
     u32 urb = 0;
     u8* cmd = mtpCommandBuffer();
     int lastState = -2;
+    u64 lastDraw = 0;
 
     while (appletMainLoop()) {
         padUpdate(&g_pad);
@@ -210,7 +211,15 @@ int main(int argc, char** argv) {
             logPrintf("transfer failed, waiting for the client\n");
             mtpReset();
         }
-        consoleUpdate(NULL);
+        // consoleUpdate waits for the display (1/60 s). Clients may send
+        // hundreds of small commands per file, so redraw only when there is
+        // new text, and not too often. The poll above redraws as soon as the
+        // client goes quiet.
+        u64 now = armTicksToNs(armGetSystemTick());
+        if (now - lastDraw >= 100000000ull && logTakeDirty()) {
+            consoleUpdate(NULL);
+            lastDraw = armTicksToNs(armGetSystemTick());
+        }
     }
 
     usbMtpExit();

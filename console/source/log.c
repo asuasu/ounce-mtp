@@ -12,6 +12,7 @@
 // over MTP) on this system.
 static FILE* g_log;
 static bool g_logOn;
+static bool g_dirty;   // printed since the last logTakeDirty
 
 static void logBegin(void) { if (g_logOn) g_log = fopen(LOG_PATH, "a"); }
 static void logEnd(void) { if (g_log) fclose(g_log); g_log = NULL; }
@@ -26,11 +27,18 @@ void logOpen(void) {
 
 void logClose(void) { g_logOn = false; }
 
+bool logTakeDirty(void) {
+    bool d = g_dirty;
+    g_dirty = false;
+    return d;
+}
+
 void logPrintf(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     vprintf(fmt, ap);
     va_end(ap);
+    g_dirty = true;
     if (fmt[0] != '\r') {
         bool nested = g_log != NULL;
         if (!nested) logBegin();
